@@ -224,6 +224,9 @@ void sendData() {
     ptr += wpilib_protocol::writeAnalogData(xrp::getRangefinderDistance5V(), buffer, ptr);
   }
 
+  fieldMask |= wpilib_protocol::STATUS_INPUT_VOLTAGE;
+  ptr += wpilib_protocol::writeInputVoltageData(xrp::getInputVoltageMeasure(), buffer, ptr);
+
   fieldMask |= wpilib_protocol::STATUS_TIMING;
   ptr += wpilib_protocol::writeTimingData(buffer, ptr);
   if (sendCommandAck) {

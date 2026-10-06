@@ -26,25 +26,13 @@ flags = [
 suites = {
     "debug_log": [],
     "identify_led": [],
-    "protocol": [
-        "src/wpilib_protocol.cpp",
-        "src/byteutils.cpp",
-        "src/watchdog.cpp",
-        "src/XRPServo.cpp"
-    ],
-    "config": [
-        "src/config.cpp"
-    ],
-    "transport": [
-        "src/bluetooth_transport.cpp",
-        "src/main.cpp",
-        "src/status_file.cpp",
-        "src/input_voltage.cpp",
-        "src/config.cpp",
-        "src/wpilib_protocol.cpp",
-        "src/byteutils.cpp",
-        "src/watchdog.cpp"
-    ]
+    "input_voltage": ["src/input_voltage.cpp"],
+    "protocol": ["src/wpilib_protocol.cpp", "src/byteutils.cpp", "src/watchdog.cpp",
+                 "src/XRPServo.cpp"],
+    "config": ["src/config.cpp"],
+    "transport": ["src/bluetooth_transport.cpp", "src/main.cpp", "src/config.cpp",
+                  "src/wpilib_protocol.cpp", "src/byteutils.cpp", "src/watchdog.cpp",
+                  "src/input_voltage.cpp", "src/status_file.cpp"],
 }
 for test in sorted((root / "test/native").glob("*_test.cpp")):
     suite = test.stem.removesuffix("_test")
