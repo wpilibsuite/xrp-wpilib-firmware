@@ -1,11 +1,11 @@
 #include "byteutils.h"
-#include "wpilibudp.h"
+#include "wpilib_protocol.h"
 #include "robot.h"
 #include "watchdog.h"
 #include "imu.h"
 #include "packet_sequence.h"
 
-namespace wpilibudp {
+namespace wpilib_protocol {
 
 static xrp::PacketSequence controlSequence;
 xrp::Watchdog _dsWatchdog{"status"};
@@ -189,4 +189,4 @@ int writeAnalogData(int deviceId, float voltage, char* buffer, int offset) {
   return 7; // +1 for size byte
 }
 
-} // namespace wpilibudp
+} // namespace wpilib_protocol
