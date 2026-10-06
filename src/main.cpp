@@ -1,31 +1,25 @@
 #include "debug_log.h"
 
 #include <Arduino.h>
-#include <ArduinoJson.h>
 #include <LittleFS.h>
 #include <SingleFileDrive.h>
-#include <WebServer.h>
-#include <WiFi.h>
-#include <WiFiUdp.h>
 #include <Wire.h>
 
-#include <vector>
+#include <string>
+#include <string.h>
 
+#include "bluetooth_transport.h"
 #include "byteutils.h"
 #include "config.h"
-#include "status_file.h"
-#include "imu.h"
-#include "robot.h"
-#include "wpilib_protocol.h"
 #include "encoder.h"
 #include "encoder_direction.h"
+#include "imu.h"
+#include "robot.h"
+#include "status_file.h"
+#include "wpilib_protocol.h"
 
 // Resource strings
 extern "C" {
-const unsigned char* GetResource_index_html(size_t* len);
-const unsigned char* GetResource_normalize_css(size_t* len);
-const unsigned char* GetResource_skeleton_css(size_t* len);
-const unsigned char* GetResource_xrp_js(size_t* len);
 const unsigned char* GetResource_VERSION(size_t* len);
 }
 
@@ -36,52 +30,36 @@ const unsigned char* GetResource_VERSION(size_t* len);
   #define MYWIRE Wire1
 #endif
 
-char DEFAULT_SSID[32];
+char BLUETOOTH_DEVICE_NAME[32];
+char CHIP_ID[20];
+char DEFAULT_BLUETOOTH_NAME_SUFFIX[20];
 
-XRPConfiguration config;
+char transportPacketBuf[bluetooth_transport::MAX_PACKET_SIZE];
 
-// HTTP server
-WebServer webServer(5000);
-
-// UDP
-WiFiUDP udp;
-char udpPacketBuf[UDP_TX_PACKET_MAX_SIZE + 1];
-IPAddress udpRemoteAddr;
-uint16_t udpRemotePort;
-
-// std::vector<std::string> outboundMessages;
-
-// TEMP: Status
-unsigned long _wsMessageCount = 0;
+// Serial diagnostics
 unsigned long _lastMessageStatusPrint = 0;
-int _baselineUsedHeap = 0;
 
 unsigned long _avgLoopTimeUs = 0;
 unsigned long _loopTimeMeasurementCount = 0;
-
 uint16_t seq = 0;
 
-// Generate the status text file
-void writeStatusToDisk(NetworkMode netMode, char *chipID) {
-  size_t len;
-  const auto* version = GetResource_VERSION(&len);
+// Called only during setup, before Bluetooth and the USB status drive start.
+void updateStatusFile() {
+  size_t versionLength = 0;
+  const auto* version = GetResource_VERSION(&versionLength);
   std::string contents = "Version: ";
-  contents.append(reinterpret_cast<const char*>(version), len);
-  contents += "\nChip ID: ";
-  contents += chipID;
-  if (netMode == NetworkMode::AP) {
-    contents += "\nWiFi Mode: AP\nAP SSID: " + config.networkConfig.defaultAPName;
-    contents += "\nAP PASS: " + config.networkConfig.defaultAPPassword;
-    if (config.networkConfig.defaultAPChannel != 0) {
-      contents += "\nAP CHAN: " + std::to_string(config.networkConfig.defaultAPChannel);
-    }
-  } else {
-    contents += "\nWiFi Mode: STA\nConnected to ";
-    contents += WiFi.SSID().c_str();
+  contents.append(reinterpret_cast<const char*>(version), versionLength);
+  if (contents.back() != '\n') {
+    contents += '\n';
   }
-  contents += "\nIP Address: ";
-  contents += WiFi.localIP().toString().c_str();
-  contents += '\n';
+  contents += "Chip ID: ";
+  contents += CHIP_ID;
+  contents += "\nBluetooth Name: ";
+  contents += BLUETOOTH_DEVICE_NAME;
+  contents += "\nConfig Version: " + std::to_string(XRP_CONFIG_VERSION);
+  contents += "\nConfig File: ";
+  contents += XRP_CONFIG_PATH;
+  contents += "\nTransport: Bluetooth LE GATT + L2CAP Credit-Based Mode\n";
 
   if (!xrp::writeStatusIfChanged(contents)) {
     debug_log::println("[STATUS] Failed to update status.txt");
@@ -89,38 +67,11 @@ void writeStatusToDisk(NetworkMode netMode, char *chipID) {
 }
 
 // ==================================================
-// UDP Management Functions
+// Bluetooth Transport Functions
 // ==================================================
 
-// Update the remote UDP socket information (used to send data upstream)
-void updateRemoteInfo() {
-  // Update the remote address if needed
-  if (!udpRemoteAddr.isSet()) {
-    debug_log::log("[NET] Received first UDP connect from %s:%d\n", udp.remoteIP().toString().c_str(), udp.remotePort());
-    udpRemoteAddr = udp.remoteIP();
-    udpRemotePort = udp.remotePort();
-  }
-  else {
-    bool shouldUpdate = false;
-    if (udpRemoteAddr != udp.remoteIP()) {
-      shouldUpdate = true;
-    }
-    if (udpRemotePort != udp.remotePort()) {
-      shouldUpdate = true;
-    }
-
-    if (shouldUpdate) {
-      udpRemoteAddr = udp.remoteIP();
-      udpRemotePort = udp.remotePort();
-    }
-  }
-}
-
 void sendStatusPacket(char* buffer, int size) {
-  if (udpRemoteAddr.isSet()) {
-    udp.beginPacket(udpRemoteAddr.toString().c_str(), udpRemotePort);
-    udp.write(buffer, size);
-    udp.endPacket();
+  if (bluetooth_transport::sendPacket(buffer, size)) {
     seq++;
   }
 }
@@ -203,73 +154,15 @@ void sendData() {
   sendStatusPacket(buffer, size);
 }
 
-// ==================================================
-// Web Server Management Functions
-// ==================================================
-void setupWebServerRoutes() {
-  webServer.on("/", []() {
-    size_t len;
-    webServer.send(200, "text/html", GetResource_index_html(&len), len);
-  });
-
-  webServer.on("/normalize.css", []() {
-    size_t len;
-    webServer.send(200, "text/css", GetResource_normalize_css(&len), len);
-  });
-
-  webServer.on("/skeleton.css", []() {
-    size_t len;
-    webServer.send(200, "text/css", GetResource_skeleton_css(&len), len);
-  });
-
-  webServer.on("/xrp.js", []() {
-    size_t len;
-    webServer.send(200, "text/javascript", GetResource_xrp_js(&len), len);
-  });
-
-  webServer.on("/getconfig", []() {
-    File f = LittleFS.open("/config.json", "r");
-    if (webServer.streamFile(f, "text/json") != f.size()) {
-      debug_log::println("[WEB] Sent less data than expected for /getconfig");
-    }
-    f.close();
-  });
-
-  webServer.on("/resetconfig", []() {
-    if (webServer.method() != HTTP_POST) {
-      webServer.send(405, "text/plain", "Method Not Allowed");
-      return;
-    }
-    File f = LittleFS.open("/config.json", "w");
-    f.print(generateDefaultConfig(DEFAULT_SSID).toJsonString().c_str());
-    f.close();
-    webServer.send(200, "text/plain", "OK");
-  });
-
-  webServer.on("/saveconfig", []() {
-    if (webServer.method() != HTTP_POST) {
-      webServer.send(405, "text/plain", "Method Not Allowed");
-      return;
-    }
-    auto postBody = webServer.arg("plain");
-    File f = LittleFS.open("/config.json", "w");
-    f.print(postBody);
-    f.close();
-    debug_log::println("[CONFIG] Configuration Updated Remotely");
-
-    webServer.send(200, "text/plain", "OK");
-  });
-}
-
 void checkPrintStatus() {
   if (millis() - _lastMessageStatusPrint > 5000) {
 
     int usedHeap = rp2040.getUsedHeap();
     const auto logCounts = debug_log::counters();
-    debug_log::log("t(ms):%lu h:%d msg:%lu lt(us):%lu "
+    debug_log::log("t(ms):%lu h:%d bt:%d lt(us):%lu "
                    "log_drop:%lu log_supp:%lu log_trunc:%lu\n",
                    static_cast<unsigned long>(millis()), usedHeap,
-                   _wsMessageCount, _avgLoopTimeUs,
+                   bluetooth_transport::connected() ? 1 : 0, _avgLoopTimeUs,
                    static_cast<unsigned long>(logCounts.dropped),
                    static_cast<unsigned long>(logCounts.suppressed),
                    static_cast<unsigned long>(logCounts.truncated));
@@ -285,37 +178,10 @@ void updateLoopTime(unsigned long loopStart) {
   _avgLoopTimeUs = (totalTime + loopTime) / _loopTimeMeasurementCount;
 }
 
-NetworkMode setupNetwork(XRPConfiguration configuration) {
+void setupBluetoothTransport() {
+  bluetooth_transport::begin(BLUETOOTH_DEVICE_NAME);
 
-  // Busy-loop if there's no WiFi hardware
-  if (WiFi.status() == WL_NO_MODULE) {
-    debug_log::println("[NET] No WiFi Module");
-    while (true);
-  }
-
-  // Set up WiFi AP
-  WiFi.setHostname(DEFAULT_SSID);
-
-  // Use configuration information
-  NetworkMode netConfigResult = configureNetwork(configuration);
-  debug_log::log("[NET] Actual WiFi Mode: %s\n", netConfigResult == NetworkMode::AP ? "AP" : "STA");
-
-  // Set up HTTP server routes
-  debug_log::println("[NET] Setting up Config webserver");
-  setupWebServerRoutes();
-
-  webServer.begin();
-  debug_log::println("[NET] Config webserver listening on *:5000");
-
-  // Set up UDP
-  udp.begin(3540);
-  debug_log::println("[NET] UDP socket listening on *:3540");
-
-  debug_log::println("[NET] Network Ready");
-  debug_log::log("[NET] SSID: %s\n", WiFi.SSID().c_str());
-  debug_log::log("[NET] IP: %s\n", WiFi.localIP().toString().c_str());
-
-  return netConfigResult;
+  debug_log::println("[BT] Bluetooth transport ready");
 }
 
 void setup() {
@@ -330,20 +196,25 @@ void setup() {
   MYWIRE.setSDA(I2C_SDA_1);
   MYWIRE.begin();
 
-  // Give a few seconds if attaching a Serail port listener
+  // Give a few seconds if attaching a Serial port listener
   delay(2000);
 
-  // Generate the default SSID using the flash ID
+  // Generate the default Bluetooth name suffix using the flash ID
   pico_unique_board_id_t id_out;
   pico_get_unique_board_id(&id_out);
-  char chipID[20];
-  sprintf(chipID, "%02x%02x-%02x%02x", id_out.id[4], id_out.id[5], id_out.id[6], id_out.id[7]);
-  sprintf(DEFAULT_SSID, "XRP-%s", chipID);
+  snprintf(CHIP_ID, sizeof(CHIP_ID), "%02x%02x-%02x%02x", id_out.id[4],
+           id_out.id[5], id_out.id[6], id_out.id[7]);
+  snprintf(DEFAULT_BLUETOOTH_NAME_SUFFIX,
+           sizeof(DEFAULT_BLUETOOTH_NAME_SUFFIX), "%s", CHIP_ID);
 
-  // Read Config
-  config = loadConfiguration(DEFAULT_SSID);
+  XRPConfiguration config = loadConfiguration(DEFAULT_BLUETOOTH_NAME_SUFFIX);
+  std::string bluetoothDeviceName =
+      buildBluetoothDeviceName(config.bluetoothConfig.deviceNameSuffix);
+  strncpy(BLUETOOTH_DEVICE_NAME, bluetoothDeviceName.c_str(),
+          sizeof(BLUETOOTH_DEVICE_NAME) - 1);
+  BLUETOOTH_DEVICE_NAME[sizeof(BLUETOOTH_DEVICE_NAME) - 1] = '\0';
 
-  // MUST BE BEFORE imuCalibrate (has digitalWrites) and configureNetwork
+  // MUST BE BEFORE imuCalibrate (has digitalWrites) and Bluetooth startup
   xrp::robotInit();
 
   // Initialize IMU
@@ -353,11 +224,11 @@ void setup() {
   debug_log::println("[IMU] Beginning IMU calibration");
   xrp::imuCalibrate(5000);
 
-  // Setup Network
-  NetworkMode netMode = setupNetwork(config);
+  // Update identification before Bluetooth callbacks or USB file reads can run.
+  updateStatusFile();
 
-  // Write current status file
-  writeStatusToDisk(netMode,chipID);
+  // Setup Bluetooth transport
+  setupBluetoothTransport();
 
   // NOTE: For now, we'll force init the reflectance sensor
   // TODO Enable this via configuration
@@ -370,9 +241,7 @@ void setup() {
   xrp::inputVoltageMeasureInit();
 
   _lastMessageStatusPrint = millis();
-  _baselineUsedHeap = rp2040.getUsedHeap();
-
-  // Emulates a FAT-formatted USB stick 
+  // Emulates a FAT-formatted USB stick
   // to allow txt file to be read if USB connected
   singleFileDrive.begin("status.txt", "XRP-Status.txt");
 }
@@ -380,24 +249,33 @@ void setup() {
 void loop() {
   unsigned long loopStartTime = micros();
 
-  // Check for (configuration) requests from webServer
-  webServer.handleClient();
-
-  // Check for data via udp (from client code)
-  int packetSize = udp.parsePacket();
-  if (packetSize) {
-    updateRemoteInfo();
-
-    // Read the packet
-    int n = udp.read(udpPacketBuf, UDP_TX_PACKET_MAX_SIZE);
-    wpilib_protocol::processPacket(udpPacketBuf, n);
+  // A disconnect/reconnect may occur entirely between loop iterations. Read
+  // the session and packet atomically so the new peer can start at any sequence.
+  static uint32_t previousSession = 0;
+  // Bound work so sustained control traffic cannot starve outputs.
+  constexpr unsigned MAX_CONTROL_PACKETS_PER_LOOP = 16;
+  for (unsigned i = 0; i < MAX_CONTROL_PACKETS_PER_LOOP; ++i) {
+    size_t packetSize = 0;
+    uint32_t session;
+    bool havePacket = bluetooth_transport::readPacket(
+        transportPacketBuf, sizeof(transportPacketBuf), &packetSize, &session);
+    if (session != previousSession) {
+      previousSession = session;
+      wpilib_protocol::resetState();
+      xrp::robotSetEnabled(false);
+      xrp::imuSetEnabled(false);
+    }
+    if (!havePacket) {
+      break;
+    }
+    wpilib_protocol::processPacket(transportPacketBuf, static_cast<int>(packetSize));
   }
 
   xrp::imuPeriodic();
   xrp::rangefinderPollForData();
 
-  // Disable the robot when the UDP watchdog timesout
-  // Also reset the max sequence number so we can handle reconnects
+  // Disable the robot when the driver station watchdog times out.
+  // Also reset the max sequence number so we can handle reconnects.
   if (!wpilib_protocol::dsWatchdogActive()) {
     wpilib_protocol::resetState();
     xrp::robotSetEnabled(false);
@@ -405,7 +283,7 @@ void loop() {
   }
 
   if (xrp::robotPeriodic()) {
-    // Package up and send all the data to client udp
+    // Package up and send all the data to the Bluetooth client.
     sendData();
   }
 
