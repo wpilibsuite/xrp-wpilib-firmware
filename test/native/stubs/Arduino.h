@@ -13,7 +13,8 @@ inline int analogRead(uint8_t pin) {
   testAnalogPin = pin;
   return testAnalogValue;
 }
-inline uint32_t testMicros = 1000000;
+inline uint64_t testMicros = 1000000;
+inline uint64_t time_us_64() { return testMicros; }
 inline uint32_t micros() { return testMicros; }
 inline uint32_t testMillisOffset = 0;
 inline uint32_t millis() { return testMillisOffset + testMicros / 1000; }

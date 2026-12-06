@@ -57,8 +57,11 @@ bool dsWatchdogActive();
 using DeviceNameHandler = uint8_t (*)(const char* deviceName, size_t length);
 
 void setDeviceNameHandler(DeviceNameHandler handler);
-bool processPacket(char* buffer, int size);
+// Validate framing, freshness and sequence before selecting the reply route.
+bool acceptPacket(char* buffer, int size, uint64_t receivedAtUs);
+void applyAcceptedPacket(char* buffer, uint64_t receivedAtUs);
 void resetState();
+bool resetIfControlExpired();
 uint8_t lastControlByteReceived();
 bool commandAckPending();
 uint16_t commandAckFieldMask();

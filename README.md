@@ -2,17 +2,17 @@
 ## Introduction
 This repository contains a reference implementation of a [XRP robot](https://www.sparkfun.com/products/22230) that can be controlled via the WPILib XRP extension.
 
-The firmware implements a [custom binary protocol](https://github.com/wpilibsuite/allwpilib/tree/main/simulation/halsim_xrp) over Bluetooth LE. It advertises both a custom GATT service and an LE L2CAP Credit-Based Mode channel so clients can use the best packet transport available on each operating system.
+This firmware requires the Bluetooth-capable `halsim_xrp` client from the `xrp-bt` branch of allwpilib. The simulator's **XRP Bluetooth** window discovers and connects to the robot. [Matching WPILib client and protocol documentation](https://github.com/PeterJohnson/allwpilib/tree/xrp-bt/simulation/halsim_xrp)
 
 ## Documentation
-Official documentation for the XRP and how to use it with WPILib can be found on the [WPILib Docs site](https://docs.wpilib.org/en/latest/docs/xrp-robot/index.html). The documentation below is also reflected in the official WPILib documentation.
+For general XRP setup and robot programming, see the [WPILib XRP documentation](https://docs.wpilib.org/en/latest/docs/xrp-robot/index.html).
 
 ## Installation and Usage
 
 ### Firmware installation and upgrades
 To install the latest firmware on your XRP, do the following:
 
-* Download the latest firmware UF2 file from Releases
+* Build the Bluetooth firmware with `pio run -e xrp_prod` for the production board or `pio run -e xrp_beta` for the beta board. The UF2 file is at `.pio/build/<environment>/firmware.uf2`.
 * Plug the XRP into your computer with a USB cable. You should see a red power LED that lights up.
 * While holding the BOOTSEL button (the white button on the green Pico W, near the USB connector), quickly press the reset button (middle left side of the XRP board), and then release the BOOTSEL button
 * The board will temporariloy disconnect from your computer, and then reconnect as a USB storage device named "RPI-RP2"
@@ -35,7 +35,7 @@ Upon boot up, the following will happen:
 
 For ideal use, the XRP should be placed on a flat surface prior to power up, and if necessary, users can hit the reset button to restart the firmware and IMU calibration process.
 
-The configured Bluetooth name should appear in your operating system's Bluetooth pairing UI. Windows clients should use the custom GATT service. Linux and macOS clients may use either GATT or the LE L2CAP channel on PSM `0x0081`.
+Select the advertised name in the simulator's **XRP Bluetooth** window. The WPILib client uses GATT on Windows and macOS. On Linux it prefers LE L2CAP on PSM `0x0081` and falls back to GATT.
 
 The Bluetooth name can also be found by connecting the XRP to a computer, navigating to the PICODISK removable drive and opening the `XRP-Status.txt` file. This file contains the firmware version, chip ID, Bluetooth name, and configuration information. It is checked at startup and rewritten only when its contents change. Live Bluetooth diagnostics are available over USB Serial at 115200 baud.
 
@@ -148,12 +148,9 @@ Encoder period uses a fixed denominator of `1000000`; `periodNumerator >> 1` is 
 
 The XRP status `ctrl` byte is a copy of the most recent accepted control packet `ctrl` byte. The timing field's `lastControlSeq` echoes the most recent accepted motor/servo/DIO control packet sequence number (excluding rename and identify commands), and `controlRxAge10Us * 10` is the number of microseconds between receiving that control packet and producing the status packet. A `controlRxAge10Us` value of `0xffff` indicates no control packet has been accepted yet or the age exceeded the representable range. Clients can use this echo with their local control-packet send timestamps to estimate application-level round-trip latency.
 
-Control sequences use 16-bit modular ordering, accepting forward distances of 1-32767 and ignoring duplicates or stale packets. Disconnects and L2CAP channel closure reset control state, so the next session may start at any sequence number.
+Control sequences use 16-bit modular ordering, accepting forward distances of 1–32767 and ignoring duplicates or stale packets. The 500 ms driver-station watchdog measures control age from Bluetooth receipt, including time in the receive queue. On expiration, the firmware disables outputs and resets sequence ordering once. A link disconnect or closure of the controlling L2CAP channel also starts a new session. Once a GATT packet has taken control, closing the old L2CAP channel preserves GATT commands and sequence ordering.
 
-The firmware advertises preferred connection parameters of 7.5 ms minimum interval, 15 ms maximum interval, and latency 0. The central device ultimately decides the actual connection parameters. GATT clients should negotiate an ATT MTU large enough for the largest WPILib XRP packet they expect to receive; the firmware does not fragment packets across multiple notifications.
-
-#### Note
-As of 10/13/2023, you MUST use the [2024 Beta 1 version](https://github.com/wpilibsuite/allwpilib/releases/tag/v2024.1.1-beta-1) (or later) of WPILib to write XRP programs. There are also examples and templates available (look for "XRP" in the examples/templates dropdown when creating a new project).
+The firmware advertises a preferred connection interval of 7.5–15 ms and latency 0. The central device chooses the actual parameters. GATT clients subscribe through the status characteristic's client characteristic configuration descriptor (CCCD). WPILib requires an ATT MTU of at least 95 to receive a full 92-byte status packet with an Identify acknowledgement.
 
 ## Built-in IO Mapping
 

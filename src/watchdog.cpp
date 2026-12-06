@@ -6,10 +6,14 @@
 
 namespace xrp {
 
-void Watchdog::feed() {
+bool Watchdog::isFresh(uint64_t receivedAtUs) const {
+  return _wdTimeout == 0 || time_us_64() - receivedAtUs < 1000ULL * _wdTimeout;
+}
+
+void Watchdog::feed(uint64_t receivedAtUs) {
   bool wasSatisfied = _lastSatisfiedState;
   _lastSatisfiedState = true;
-  _lastFeedTime = millis();
+  _lastFeedUs = receivedAtUs;
   if (!wasSatisfied) {
     debug_log::log("[WD:%s] F -> T\n", _name.c_str());
   }
@@ -17,8 +21,7 @@ void Watchdog::feed() {
 
 bool Watchdog::satisfied() {
   bool wasSatisfied = _lastSatisfiedState;
-  _lastSatisfiedState =
-      _wdTimeout == 0 || millis() - _lastFeedTime < _wdTimeout;
+  _lastSatisfiedState = isFresh(_lastFeedUs);
   if (wasSatisfied != _lastSatisfiedState) {
     debug_log::log("[WD:%s] %s\n", _name.c_str(),
                    _lastSatisfiedState ? "F -> T" : "T -> F");

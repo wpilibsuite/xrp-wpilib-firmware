@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdint.h>
 #include <string>
 
 #define DEFAULT_WATCHDOG_TIMEOUT 500
@@ -16,16 +17,17 @@ class Watchdog {
         _wdTimeout(timeout),
         _name(name) {}
 
-    void feed();
+    bool isFresh(uint64_t receivedAtUs) const;
+    void feed(uint64_t receivedAtUs);
     bool satisfied();
     void setTimeout(unsigned long timeout);
 
 
   private:
-    unsigned long _lastFeedTime;
+    uint64_t _lastFeedUs = 0;
     unsigned long _wdTimeout;
 
-    bool _lastSatisfiedState;
+    bool _lastSatisfiedState = false;
 
     std::string _name;
 };

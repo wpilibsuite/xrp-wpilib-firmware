@@ -22,7 +22,9 @@ std::vector<char> packet(uint16_t seq, uint16_t mask = 0,
   return result;
 }
 bool process(std::vector<char> value) {
-  return processPacket(value.data(), value.size());
+  if (!acceptPacket(value.data(), value.size(), testMicros)) return false;
+  applyAcceptedPacket(value.data(), testMicros);
+  return true;
 }
 bool renameSucceeds = false;
 unsigned renameCalls = 0;
@@ -56,7 +58,7 @@ int main() {
   assert(!process(packet(2, CONTROL_MOTOR_0, {0})));
   assert(!process(packet(2, 1u << 13)));
   assert(!process(packet(2, CONTROL_DEVICE_NAME | CONTROL_MOTOR_0)));
-  assert(!processPacket(nullptr, 5));
+  assert(!acceptPacket(nullptr, 5, testMicros));
   assert(process(packet(
       2, CONTROL_MOTOR_0 | CONTROL_MOTOR_1 | CONTROL_SERVO_4 | CONTROL_DIO,
       {0x7f, 0xff, 0x80, 0, 255, 2, 2})));
@@ -67,7 +69,7 @@ int main() {
 
   // Rename failures queue a NACK and consume the understood command sequence.
   setDeviceNameHandler(renameHandler);
-  assert(!process(packet(4, CONTROL_DEVICE_NAME, {1, 'A'})));
+  assert(process(packet(4, CONTROL_DEVICE_NAME, {1, 'A'})));
   assert(commandAckPending());
   char ack[5];
   assert(writeCommandAckData(ack) == 5);
@@ -180,7 +182,7 @@ int main() {
   resetState();
   testMicros = UINT32_MAX - 49;
   assert(process(packet(0)));
-  testMicros = 50;
+  testMicros += 100;
   writeTimingData(timing);
   assert(networkToUInt16(timing, 2) == 10);
   testMicros += 700000;
@@ -209,9 +211,9 @@ int main() {
     value.resize(size);
     resetState();
     for (unsigned length = 0; length < size; ++length) {
-      assert(!processPacket(value.data(), length));
+      assert(!acceptPacket(value.data(), length, testMicros));
     }
-    assert(processPacket(value.data(), size));
+    assert(process(value));
   }
   std::puts("protocol tests passed");
 }

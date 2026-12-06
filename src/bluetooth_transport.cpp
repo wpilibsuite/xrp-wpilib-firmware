@@ -35,8 +35,10 @@ enum class Transport : uint8_t {
 };
 
 struct PacketSlot {
+  uint64_t receivedAtUs;
   uint16_t size = 0;
-  uint8_t data[MAX_PACKET_SIZE];
+  Transport transport;
+  char data[MAX_PACKET_SIZE];
 };
 
 PacketSlot rxQueue[RX_QUEUE_DEPTH];
@@ -108,6 +110,18 @@ void clearRxQueue() {
   rxReadIndex = 0;
   rxOverflow = false;
   rxMaxQueueUsed = 0;
+}
+
+// A GATT fallback can already be receiving controls when the old CoC closes.
+void discardL2capPackets() {
+  uint8_t dest = rxReadIndex;
+  for (uint8_t i = rxReadIndex; i != rxWriteIndex; i = nextQueueIndex(i)) {
+    if (rxQueue[i].transport == Transport::TRANSPORT_GATT) {
+      if (dest != i) rxQueue[dest] = rxQueue[i];
+      dest = nextQueueIndex(dest);
+    }
+  }
+  rxWriteIndex = dest;
 }
 
 hci_con_handle_t effectiveGattHandle() {
@@ -184,6 +198,8 @@ bool queueIncomingPacket(const uint8_t* packet, uint16_t size,
   }
 
   PacketSlot& slot = rxQueue[rxWriteIndex];
+  slot.receivedAtUs = time_us_64();
+  slot.transport = transport;
   memcpy(slot.data, packet, size);
   slot.size = size;
   rxWriteIndex = nextWrite;
@@ -192,8 +208,6 @@ bool queueIncomingPacket(const uint8_t* packet, uint16_t size,
   if (used > rxMaxQueueUsed) {
     rxMaxQueueUsed = used;
   }
-  activeTransport = transport;
-
   return true;
 }
 
@@ -242,20 +256,10 @@ bool packetFitsTransport(Transport transport, size_t packetSize) {
 }
 
 Transport selectTxTransport(size_t packetSize) {
-  if (activeTransport == Transport::TRANSPORT_L2CAP) {
-    if (canSendL2cap(packetSize)) {
-      return Transport::TRANSPORT_L2CAP;
-    }
-    return canSendGatt(packetSize) ? Transport::TRANSPORT_GATT
-                                   : Transport::TRANSPORT_NONE;
-  }
-
-  if (activeTransport == Transport::TRANSPORT_GATT) {
-    if (canSendGatt(packetSize)) {
-      return Transport::TRANSPORT_GATT;
-    }
-    return canSendL2cap(packetSize) ? Transport::TRANSPORT_L2CAP
-                                    : Transport::TRANSPORT_NONE;
+  if (activeTransport != Transport::TRANSPORT_NONE) {
+    return packetFitsTransport(activeTransport, packetSize)
+               ? activeTransport
+               : Transport::TRANSPORT_NONE;
   }
 
   if (canSendL2cap(packetSize)) {
@@ -603,13 +607,7 @@ int handleGattWrite(hci_con_handle_t handle, uint16_t attributeHandle,
     if (bufferSize == 0 || bufferSize > MAX_PACKET_SIZE) {
       return ATT_ERROR_INVALID_ATTRIBUTE_VALUE_LENGTH;
     }
-    // Preserve the existing control-traffic notification fallback.
-    if (!gattNotificationsEnabled) {
-      gattNotificationsEnabled = true;
-      debug_log::println("[BT] GATT status notifications enabled by control traffic");
-    }
     queueIncomingPacket(buffer, bufferSize, Transport::TRANSPORT_GATT);
-    requestCanSend();
     return 0;
   }
 
@@ -924,10 +922,16 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
           bool wasPacketChannel = closedCid == l2capChannelId;
           debug_log::log("[BT] L2CAP channel closed cid=0x%04x\n", closedCid);
           if (wasPacketChannel) {
-            ++connectionGeneration;
-            clearRxQueue();
+            bool gattOwnsControl = activeTransport == Transport::TRANSPORT_GATT;
+            if (gattOwnsControl) {
+              discardL2capPackets();
+            } else {
+              ++connectionGeneration;
+              clearRxQueue();
+              finishPendingTx();
+            }
             clearL2capConnection();
-            if (!gattNotificationsEnabled) {
+            if (!gattOwnsControl && !gattNotificationsEnabled) {
               disconnectLeConnection("L2CAP close");
             } else {
               restartAdvertisingIfIdle("L2CAP close");
@@ -1085,29 +1089,28 @@ void localAddress(char* buffer, size_t bufferSize) {
   snprintf(buffer, bufferSize, "%s", bd_addr_to_str(addr));
 }
 
-bool readPacket(char* buffer, size_t bufferSize, size_t* packetSize,
-                uint32_t* session) {
+ReceiveResult readPacket(uint32_t& session, ReceivedPacket& packet,
+                         bool (*accept)(char*, int, uint64_t)) {
   BluetoothLock lock;
-  *packetSize = 0;
-  if (session != nullptr) {
-    *session = connectionGeneration;
+  if (session != connectionGeneration) {
+    session = connectionGeneration;
+    return ReceiveResult::SESSION_CHANGED;
   }
   if (rxReadIndex == rxWriteIndex) {
-    return false;
+    return ReceiveResult::EMPTY;
   }
 
   PacketSlot& slot = rxQueue[rxReadIndex];
-  if (slot.size > bufferSize) {
-    rxReadIndex = nextQueueIndex(rxReadIndex);
-    ++rxPacketsDropped;
-    return false;
-  }
-
-  memcpy(buffer, slot.data, slot.size);
-  *packetSize = slot.size;
   rxReadIndex = nextQueueIndex(rxReadIndex);
-
-  return true;
+  if (!accept(slot.data, slot.size, slot.receivedAtUs)) {
+    return ReceiveResult::IGNORED;
+  }
+  if (txPending && txTransport != slot.transport) finishPendingTx();
+  activeTransport = slot.transport;
+  packet.size = slot.size;
+  packet.receivedAtUs = slot.receivedAtUs;
+  memcpy(packet.data, slot.data, slot.size);
+  return ReceiveResult::ACCEPTED;
 }
 
 bool sendPacket(const char* buffer, size_t packetSize) {

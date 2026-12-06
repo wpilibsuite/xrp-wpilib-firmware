@@ -377,10 +377,10 @@ int main() {
          ATT_ERROR_REQUEST_NOT_SUPPORTED);
   assert(write(controlHandle, {1}, connection, ATT_TRANSACTION_MODE_NONE, 1) ==
          ATT_ERROR_INVALID_OFFSET);
-  assert(write(controlHandle, {1}) == 0);
-  // Preserve the existing control-traffic subscription fallback.
-  assert(connectionDiagnostics().gattNotificationsEnabled);
-  assert(sendPacket("abc", 3));
+  assert(write(controlHandle, {0, 0, 0, 0, 0}) == 0);
+  loop();
+  assert(!connectionDiagnostics().gattNotificationsEnabled);
+  assert(!sendPacket("abc", 3));
   assert(write(cccHandle, {1, 0}) == 0);
   updateConnection(connection, 6);
   updateConnection(connection + 1, 12);
@@ -413,8 +413,16 @@ int main() {
   canSend(cid + 1);
   assert(connectionDiagnostics().txCanSendRequested);
   assert(write(cccHandle, {0, 0}) == 0);
-  assert(write(controlHandle, {2}) == 0);
-  assert(connectionDiagnostics().gattNotificationsEnabled);
+  assert(write(controlHandle, {0, 1, 0, 0, 0}) == 0);
+  loop();
+  assert(!connectionDiagnostics().gattNotificationsEnabled);
+  assert(!sendPacket("unsubscribed", 12));
+  {
+    BluetoothLock lock;
+    uint8_t value[2] = {255, 255};
+    assert(service->read_callback(connection, cccHandle, 0, value, 2) == 2);
+    assert(value[0] == 0 && value[1] == 0);
+  }
   assert(write(cccHandle, {1, 0}) == 0);
   assert(sendPacket("new",
                     3));  // Reuses the still-outstanding notification callback.
@@ -426,12 +434,8 @@ int main() {
   incomingL2cap(cid + 1);
   assert(accepts == 1 && declines == 1);
   openL2cap();
-  char rx[512];
-  size_t size;
-  while (readPacket(rx, sizeof(rx), &size)) {
-  }
-  receive({0x12, 0x34});  // Select L2CAP for status replies.
-  assert(readPacket(rx, sizeof(rx), &size) && size == 2);
+  control(2, 0);
+  loop();  // An accepted L2CAP control selects it for status replies.
 
   // BTstack borrows A across calls; coalescing B/C must not corrupt A.
   assert(sendPacket("AAAAA", 5));
@@ -460,7 +464,11 @@ int main() {
   // LE link without closing L2CAP. New replies must follow GATT controls.
   assert(sendPacket("L2 in flight", 12));
   assert(sendPacket("L2 pending", 10));
-  assert(write(controlHandle, {0, 1, 0, 0, 0}) == 0);
+  assert(write(controlHandle, {0, 3, 0, 0, 0}) == 0);
+  loop();
+  control(2, 0);  // Stale on the abandoned channel.
+  receive({0, 4, 0, 0, 1});  // Truncated motor field.
+  loop();
   auto gattSentBeforeFallback = sentGatt.size();
   assert(sendPacket("GATT reply", 10));
   assert(sentGatt.size() == gattSentBeforeFallback + 1);
@@ -481,10 +489,33 @@ int main() {
   assert(sentGatt.back() == std::vector<uint8_t>(
          {'G', 'A', 'T', 'T', ' ', 'p', 'e', 'n', 'd', 'i', 'n', 'g'}));
 
+  // Closing the abandoned CoC preserves the active GATT session, including
+  // commands interleaved with unread L2CAP traffic and an explicit unsubscribe.
+  assert(write(controlHandle, {0, 4, 1, 0, 0}) == 0);
+  loop();
+  assert(xrp::testRobotEnabled);
+  assert(write(cccHandle, {0, 0}) == 0);
+  assert(!sendPacket("unsubscribed", 12));
+  auto gattSession = connectionSession();
+  auto identifies = xrp::testIdentifyCalls;
+  control(20, 0);
+  assert(write(controlHandle, {0, 5, 0, 0x40, 0}) == 0);
+  control(21, 0);
+  assert(write(controlHandle, {0, 6, 0, 0x40, 0}) == 0);
+  emit(channelHandler, {L2CAP_EVENT_CHANNEL_CLOSED, 0, cid, 0});
+  assert(connectionSession() == gattSession && disconnectedHandle != connection);
+  assert(connectionDiagnostics().rxQueueUsed == 2);
+  loop();
+  assert(xrp::testRobotEnabled && xrp::testIdentifyCalls == identifies + 2);
+  assert(write(cccHandle, {1, 0}) == 0);
+  incomingL2cap();
+  openL2cap();
+
   // Also support returning to L2CAP while a GATT callback is still queued.
   gattReady = false;
   assert(sendPacket("old GATT", 8));
-  receive({0, 2, 0, 0, 0});
+  control(7, 0);
+  loop();
   assert(sendPacket("new L2", 6));
   assert(borrowedSize == 6 && std::memcmp(borrowedSdu, "new L2", 6) == 0);
   assert(sendPacket("L2 pending", 10));
@@ -497,28 +528,29 @@ int main() {
   assert(borrowedSize == 10 &&
          std::memcmp(borrowedSdu, "L2 pending", 10) == 0);
   completeL2cap();
-  while (readPacket(rx, sizeof(rx), &size)) {}
-
+  ReceivedPacket rx;
+  uint32_t readSession = session;
+  auto acceptRaw = [](char*, int, uint64_t) { return true; };
+  auto readRaw = [&] { return readPacket(readSession, rx, acceptRaw); };
   for (unsigned i = 0; i < 20; ++i) receive({static_cast<uint8_t>(i)});
   auto full = connectionDiagnostics();
   assert(full.rxQueueUsed == full.rxQueueDepth && full.rxPacketsDropped == 5);
   for (unsigned i = 0; i < full.rxQueueDepth; ++i) {
-    assert(readPacket(rx, sizeof(rx), &size) && size == 1 &&
-           static_cast<unsigned char>(rx[0]) == i);
+    assert(readRaw() == ReceiveResult::ACCEPTED && rx.size == 1 &&
+           static_cast<unsigned char>(rx.data[0]) == i);
   }
-  assert(!readPacket(rx, sizeof(rx), &size) && size == 0);
+  assert(readRaw() == ReceiveResult::EMPTY);
   receive({3, 4});
   disconnect(connection + 1);
   assert(connectionSession() == session && connected());
   disconnect();
   connectGatt();
   assert(connectionSession() != session && connected());
-  assert(!readPacket(rx, sizeof(rx), &size));
+  assert(readRaw() == ReceiveResult::SESSION_CHANGED);
+  assert(readRaw() == ReceiveResult::EMPTY);
   assert(!connectionDiagnostics().gattNotificationsEnabled);
   assert(!sendPacket("old subscription", 16));
 
-  uint32_t readSession = 0;
-  assert(!readPacket(rx, sizeof(rx), &size, &readSession));
   assert(readSession == connectionSession());
 
   // Closing the packet channel flushes queued controls and advances the
@@ -526,17 +558,19 @@ int main() {
   incomingL2cap();
   openL2cap();
   receive({5});
-  assert(readPacket(rx, sizeof(rx), &size));
+  assert(readRaw() == ReceiveResult::ACCEPTED);
   assert(write(cccHandle, {1, 0}) == 0);
   assert(sendPacket("in flight", 9));
   assert(sendPacket("pending", 7));
   receive({6});
+  assert(write(controlHandle, {0, 0, 0, 0, 0}) == 0);
   auto closingSession = connectionSession();
   borrowedSdu = nullptr;
   l2capRequested = false;
   emit(channelHandler, {L2CAP_EVENT_CHANNEL_CLOSED, 0, cid, 0});
   assert(connectionSession() != closingSession);
-  assert(!readPacket(rx, sizeof(rx), &size));
+  assert(readRaw() == ReceiveResult::SESSION_CHANGED);
+  assert(readRaw() == ReceiveResult::EMPTY);
   assert(!connectionDiagnostics().txPending);
   assert(sendPacket("GATT fallback", 13));
   assert(sentGatt.back() ==
@@ -565,7 +599,8 @@ int main() {
     openL2cap();
     assert(connectionSession() != oldSession);
     assert(!connectionDiagnostics().txPending);
-    assert(!readPacket(rx, sizeof(rx), &size));
+    assert(readRaw() == ReceiveResult::SESSION_CHANGED);
+    assert(readRaw() == ReceiveResult::EMPTY);
     control(0, 0);
     loop();
     assert(!xrp::testRobotEnabled && wpilib_protocol::dsWatchdogActive());
@@ -628,6 +663,25 @@ int main() {
   assert(testUsbWrites == usbWrites + 1);
   testUsbConnected = false;
 
+  // A queued control has only the time remaining from its radio receipt.
+  auto enables = xrp::testEnableCalls;
+  control(10);
+  testMicros += 500000;
+  loop();
+  assert(xrp::testEnableCalls == enables && !wpilib_protocol::dsWatchdogActive());
+  control(10);  // Expired controls do not consume their sequence.
+  testMicros += 60000;
+  loop();
+  char timing[4];
+  wpilib_protocol::writeTimingData(timing);
+  assert(networkToUInt16(timing) == 10 && networkToUInt16(timing, 2) == 6000);
+  testMicros += 439999;
+  loop();
+  assert(xrp::testRobotEnabled && wpilib_protocol::dsWatchdogActive());
+  testMicros++;
+  loop();
+  assert(!xrp::testRobotEnabled && !wpilib_protocol::dsWatchdogActive());
+
   // Test the status encoder path in main.cpp, including signed wrap and the
   // invalid period sentinel before left-encoder direction reversal.
   xrp::testEncoderCount = INT32_MIN;
@@ -660,6 +714,8 @@ int main() {
   auto identifyCalls = xrp::testIdentifyCalls;
   receive({0x12, 0x34, 1, 0x40, 0});
   loop();
+  receive({0x12, 0x34, 1, 0x40, 0});
+  loop();
   assert(xrp::testIdentifyCalls == identifyCalls + 1);
   assert(!xrp::testRobotEnabled && !wpilib_protocol::dsWatchdogActive());
   assert(!_restartRequested && LittleFS.writeOpens == writes);
@@ -684,6 +740,10 @@ int main() {
 
   // Each new ACK gets the full repeat interval, including a new command near
   // expiry of a previous NACK. Failed saves must leave outputs disabled.
+  disconnect();
+  connectLe();
+  incomingL2cap();
+  openL2cap();
   std::strcpy(DEFAULT_BLUETOOTH_NAME_SUFFIX, "AAAA-BBBB");
   wpilib_protocol::setDeviceNameHandler(handleBluetoothDeviceNameRequest);
   control(1);

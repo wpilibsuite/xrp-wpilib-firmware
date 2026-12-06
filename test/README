@@ -22,14 +22,14 @@ Coverage includes:
 - motor-command processing and watchdog shutdown with a full diagnostic queue
   and stalled USB reader, and USB draining after control processing;
 - packet lengths, all fixed-field masks, duplicate/stale sequences, rollover,
-  arbitrary initial sequences, watchdog resets, and rename ACK/timing echoes;
+  arbitrary initial sequences, queue age at watchdog expiry, and timing echoes;
 - degree-to-servo round trips and analog/encoder boundary values;
 - INI parsing, integer overflow, escaped names, and config preservation on
   short writes, failed close/sync, failed rename, and failed open;
 - L2CAP retained SDU buffers, coalescing, inline/deferred callbacks, request
   errors, pending channel reservations, queue overflow, and foreign peers;
-- GATT fallback with a credit-starved L2CAP channel still open, switching back
-  to L2CAP, and delayed callbacks from the previously selected transport;
+- GATT subscription changes, fallback with a credit-starved L2CAP channel,
+  queued GATT controls across L2CAP closure, and delayed packets and callbacks;
 - the actual main loop during fast L2CAP reconnects with reused handles/CIDs,
   either LE/ATT event order, queued RX/TX, sequence zero before watchdog expiry,
   L2CAP-only closure, and disconnect without a new packet;
@@ -41,7 +41,7 @@ Coverage includes:
   allocations, wraparound at 0x007f, occupied channels, and Classic/LE interleaving.
 
 Hardware retest (native tests cannot reproduce controller/OS radio timing):
-1. On Linux/macOS L2CAP, disconnect/reconnect at least 128 times without
+1. On Linux L2CAP, disconnect/reconnect at least 128 times without
    rebooting XRP, crossing the 64-channel LE CID range twice. Include restarting
    the client and reconnecting within 500 ms. Confirm
    controls and status resume, and queued commands do not survive disconnect.
@@ -49,10 +49,8 @@ Hardware retest (native tests cannot reproduce controller/OS radio timing):
 3. Repeat with a busy link and with a second client attempting to connect.
 4. Rename while enabled: outputs should stop, a success ACK should arrive,
    and reconnect should work under the new name after reboot.
-5. Smoke-test GATT, including notification disable/re-enable and reconnect.
-
-The protocol uses modular sequence comparisons and automatically enables GATT
-notifications when control traffic arrives.
+5. Smoke-test GATT on Linux, Windows, and macOS, including notification
+   disable/re-enable, a 92-byte Identify status at ATT MTU 95, and reconnect.
 
 Serial latency retest:
 1. Capture USB Serial during normal control traffic and verify the periodic

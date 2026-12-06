@@ -34,7 +34,7 @@ char BLUETOOTH_DEVICE_NAME[32];
 char CHIP_ID[20];
 char DEFAULT_BLUETOOTH_NAME_SUFFIX[20];
 
-char transportPacketBuf[bluetooth_transport::MAX_PACKET_SIZE];
+bluetooth_transport::ReceivedPacket controlPacket;
 
 // Serial diagnostics
 unsigned long _lastMessageStatusPrint = 0;
@@ -379,32 +379,39 @@ void setup() {
   singleFileDrive.begin("status.txt", "XRP-Status.txt");
 }
 
+void checkControlTimeout() {
+  if (wpilib_protocol::resetIfControlExpired()) {
+    xrp::robotSetEnabled(false);
+    xrp::imuSetEnabled(false);
+  }
+}
+
+bool acceptControlPacket(char* buffer, int size, uint64_t receivedAtUs) {
+  return !_restartRequested &&
+         wpilib_protocol::acceptPacket(buffer, size, receivedAtUs);
+}
+
 void loop() {
   unsigned long loopStartTime = micros();
 
-  // A disconnect/reconnect may occur entirely between loop iterations. Read
-  // the session and packet atomically so the new peer can start at any sequence.
-  static uint32_t previousSession = 0;
+  checkControlTimeout();
+  static uint32_t session = 0;
   // Bound work so sustained control traffic cannot starve outputs or reboot.
   constexpr unsigned MAX_CONTROL_PACKETS_PER_LOOP = 16;
   for (unsigned i = 0; i < MAX_CONTROL_PACKETS_PER_LOOP; ++i) {
-    size_t packetSize = 0;
-    uint32_t session;
-    bool havePacket = bluetooth_transport::readPacket(
-        transportPacketBuf, sizeof(transportPacketBuf), &packetSize, &session);
-    if (session != previousSession) {
-      previousSession = session;
+    using bluetooth_transport::ReceiveResult;
+    auto result = bluetooth_transport::readPacket(session, controlPacket,
+                                                  acceptControlPacket);
+    if (result == ReceiveResult::EMPTY) break;
+    if (result == ReceiveResult::SESSION_CHANGED) {
       wpilib_protocol::resetState();
       wpilib_protocol::clearCommandAck();
       _commandAckUntilMs = 0;
       xrp::robotSetEnabled(false);
       xrp::imuSetEnabled(false);
-    }
-    if (!havePacket) {
-      break;
-    }
-    if (!_restartRequested) {
-      wpilib_protocol::processPacket(transportPacketBuf, static_cast<int>(packetSize));
+    } else if (result == ReceiveResult::ACCEPTED) {
+      wpilib_protocol::applyAcceptedPacket(controlPacket.data,
+                                           controlPacket.receivedAtUs);
     }
   }
 
@@ -416,13 +423,7 @@ void loop() {
   xrp::imuPeriodic();
   xrp::rangefinderPollForData();
 
-  // Disable the robot when the driver station watchdog times out.
-  // Also reset the max sequence number so we can handle reconnects.
-  if (!wpilib_protocol::dsWatchdogActive()) {
-    wpilib_protocol::resetState();
-    xrp::robotSetEnabled(false);
-    xrp::imuSetEnabled(false);
-  }
+  checkControlTimeout();
 
   if (xrp::robotPeriodic()) {
     // Package up and send all the data to the Bluetooth client.

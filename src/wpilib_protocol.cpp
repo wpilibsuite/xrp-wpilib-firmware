@@ -10,7 +10,7 @@ namespace wpilib_protocol {
 
 static xrp::PacketSequence controlSequence;
 uint16_t lastControlSeq = 0;
-uint32_t lastControlPacketMicros = 0;
+uint64_t lastControlPacketMicros = 0;
 uint8_t lastControlByte = 0;
 bool receivedControlPacket = false;
 uint16_t commandAckControlSeq = 0;
@@ -95,8 +95,8 @@ uint16_t encodeControlRxAge10Us() {
     return INVALID_CONTROL_RX_AGE_10_US;
   }
 
-  uint32_t ageUs = static_cast<uint32_t>(micros() - lastControlPacketMicros);
-  uint32_t age10Us =
+  uint64_t ageUs = time_us_64() - lastControlPacketMicros;
+  uint64_t age10Us =
       (ageUs + (CONTROL_RX_AGE_UNIT_US / 2)) / CONTROL_RX_AGE_UNIT_US;
   if (age10Us >= INVALID_CONTROL_RX_AGE_10_US) {
     return INVALID_CONTROL_RX_AGE_10_US;
@@ -111,31 +111,6 @@ void queueCommandAck(uint16_t seq, uint16_t fieldMask, uint8_t result) {
                                                    : COMMAND_ACK_REJECTED;
   pendingCommandAck = true;
   ++commandAckGeneration;
-}
-
-bool processDeviceNamePacket(char* buffer, int size, uint16_t seq) {
-  if (size < PACKET_HEADER_SIZE + static_cast<int>(sizeof(uint8_t))) {
-    return false;
-  }
-
-  uint8_t deviceNameLength =
-      static_cast<uint8_t>(buffer[PACKET_HEADER_SIZE]);
-  if (deviceNameLength == 0 ||
-      deviceNameLength > CONTROL_DEVICE_NAME_MAX_LENGTH ||
-      size != PACKET_HEADER_SIZE + 1 + deviceNameLength) {
-    return false;
-  }
-
-  if (!controlSequence.accept(seq)) {
-    return false;
-  }
-
-  uint8_t result = deviceNameHandler == nullptr
-                       ? COMMAND_ACK_REJECTED
-                       : deviceNameHandler(&buffer[PACKET_HEADER_SIZE + 1],
-                                           deviceNameLength);
-  queueCommandAck(seq, CONTROL_DEVICE_NAME, result);
-  return commandAckResult == COMMAND_ACK_SUCCESS;
 }
 
 bool dsWatchdogActive() {
@@ -154,6 +129,12 @@ void resetState() {
   receivedControlPacket = false;
 }
 
+bool resetIfControlExpired() {
+  if (!receivedControlPacket || _dsWatchdog.satisfied()) return false;
+  resetState();
+  return true;
+}
+
 uint8_t lastControlByteReceived() { return lastControlByte; }
 
 bool commandAckPending() { return pendingCommandAck; }
@@ -164,7 +145,7 @@ uint32_t commandAckVersion() { return commandAckGeneration; }
 
 void clearCommandAck() { pendingCommandAck = false; }
 
-bool processPacket(char* buffer, int size) {
+bool acceptPacket(char* buffer, int size, uint64_t receivedAtUs) {
   if (buffer == nullptr || size < PACKET_HEADER_SIZE) {
     return false;
   }
@@ -174,43 +155,56 @@ bool processPacket(char* buffer, int size) {
   // [    seq    ] [ ctrl ] [ field mask ] [ field data ]
 
   uint16_t seq = networkToUInt16(buffer);
-  uint8_t ctrl = buffer[2];
   uint16_t fieldMask = networkToUInt16(buffer, 3);
   if ((fieldMask & ~CONTROL_ALL_FIELDS) != 0) {
     return false;
   }
 
   if (fieldMask == CONTROL_DEVICE_NAME) {
-    return processDeviceNamePacket(buffer, size, seq);
+    if (size <= PACKET_HEADER_SIZE) return false;
+    uint8_t length = static_cast<uint8_t>(buffer[PACKET_HEADER_SIZE]);
+    if (length == 0 || length > CONTROL_DEVICE_NAME_MAX_LENGTH ||
+        size != PACKET_HEADER_SIZE + 1 + length) {
+      return false;
+    }
+  } else if (fieldMask == CONTROL_IDENTIFY) {
+    if (size != PACKET_HEADER_SIZE) return false;
+  } else if (hasField(fieldMask, CONTROL_DEVICE_NAME | CONTROL_IDENTIFY) ||
+             size != expectedControlPacketSize(fieldMask) ||
+             !_dsWatchdog.isFresh(receivedAtUs)) {
+    return false;
   }
+  return controlSequence.accept(seq);
+}
 
+void applyAcceptedPacket(char* buffer, uint64_t receivedAtUs) {
+  uint16_t seq = networkToUInt16(buffer);
+  uint16_t fieldMask = networkToUInt16(buffer, 3);
+  if (fieldMask == CONTROL_DEVICE_NAME) {
+    uint8_t length = static_cast<uint8_t>(buffer[PACKET_HEADER_SIZE]);
+    uint8_t result = deviceNameHandler == nullptr
+                         ? COMMAND_ACK_REJECTED
+                         : deviceNameHandler(&buffer[PACKET_HEADER_SIZE + 1],
+                                             length);
+    queueCommandAck(seq, CONTROL_DEVICE_NAME, result);
+    return;
+  }
   if (fieldMask == CONTROL_IDENTIFY) {
-    if (size != PACKET_HEADER_SIZE || !controlSequence.accept(seq)) return false;
     xrp::identifyRobot();
     queueCommandAck(seq, CONTROL_IDENTIFY, COMMAND_ACK_SUCCESS);
-    return true;
+    return;
   }
-
-  if (hasField(fieldMask, CONTROL_DEVICE_NAME | CONTROL_IDENTIFY) ||
-      size != expectedControlPacketSize(fieldMask)) {
-    return false;
-  }
-
-  // Check if the sequence number exceeds our latest seen seq number
-  if (!controlSequence.accept(seq)) {
-    // Not processing this
-    return false;
-  }
+  // Releasing the Bluetooth lock can run pending radio work.
+  if (!_dsWatchdog.isFresh(receivedAtUs)) return;
+  uint8_t ctrl = buffer[2];
   lastControlSeq = seq;
-  lastControlPacketMicros = micros();
+  lastControlPacketMicros = receivedAtUs;
   lastControlByte = ctrl;
   receivedControlPacket = true;
 
   // Control byte essentially encodes the enabled/disabled state
+  _dsWatchdog.feed(receivedAtUs);
   xrp::robotSetEnabled(ctrl == 1);
-
-  // Feed the watchdog
-  _dsWatchdog.feed();
 
   int ptr = PACKET_HEADER_SIZE;
   for (int channel = 0; channel < 4; channel++) {
@@ -242,8 +236,6 @@ bool processPacket(char* buffer, int size) {
       }
     }
   }
-
-  return true;
 }
 
 // ===================

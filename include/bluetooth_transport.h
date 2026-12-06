@@ -98,10 +98,18 @@ uint32_t connectionSession();
 unsigned hciState();
 const char* hciStateName();
 void localAddress(char* buffer, size_t bufferSize);
-// Return the session even when there is no packet, under the receive lock.
-// Callers can reset protocol state across disconnect/reconnect between polls.
-bool readPacket(char* buffer, size_t bufferSize, size_t* packetSize,
-                uint32_t* session = nullptr);
+struct ReceivedPacket {
+  uint64_t receivedAtUs;
+  uint16_t size;
+  char data[MAX_PACKET_SIZE];
+};
+
+enum class ReceiveResult { EMPTY, SESSION_CHANGED, IGNORED, ACCEPTED };
+// Report a new session before consuming its first packet. The predicate runs
+// under the Bluetooth lock so acceptance and reply route selection are atomic.
+// Apply hardware commands after readPacket returns ACCEPTED.
+ReceiveResult readPacket(uint32_t& session, ReceivedPacket& packet,
+                         bool (*accept)(char*, int, uint64_t));
 bool sendPacket(const char* buffer, size_t packetSize);
 
 }  // namespace bluetooth_transport
