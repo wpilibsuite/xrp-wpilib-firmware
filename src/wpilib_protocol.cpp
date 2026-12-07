@@ -19,6 +19,7 @@ uint16_t commandAckControlFieldMask = 0;
 uint8_t commandAckResult = COMMAND_ACK_REJECTED;
 bool pendingCommandAck = false;
 uint32_t commandAckGeneration = 0;
+UnpairHandler unpairHandler = nullptr;
 DeviceNameHandler deviceNameHandler = nullptr;
 xrp::Watchdog _dsWatchdog{"status"};
 
@@ -118,6 +119,8 @@ bool dsWatchdogActive() {
   return receivedControlPacket && _dsWatchdog.satisfied();
 }
 
+void setUnpairHandler(UnpairHandler handler) { unpairHandler = handler; }
+
 void setDeviceNameHandler(DeviceNameHandler handler) {
   deviceNameHandler = handler;
 }
@@ -173,10 +176,10 @@ bool acceptPacket(char* buffer, int size, uint64_t receivedAtUs) {
         size != PACKET_HEADER_SIZE + 1 + length) {
       return false;
     }
-  } else if (fieldMask == CONTROL_IDENTIFY) {
+  } else if (fieldMask == CONTROL_IDENTIFY || fieldMask == CONTROL_UNPAIR) {
     if (size != PACKET_HEADER_SIZE) return false;
   } else {
-    if (hasField(fieldMask, CONTROL_DEVICE_NAME | CONTROL_IDENTIFY) ||
+    if (hasField(fieldMask, CONTROL_DEVICE_NAME | CONTROL_IDENTIFY | CONTROL_UNPAIR) ||
         size != expectedControlPacketSize(fieldMask) ||
         !_dsWatchdog.isFresh(receivedAtUs) ||
         (needsDisabledControl && buffer[2] != 0)) {
@@ -196,6 +199,12 @@ void applyAcceptedPacket(char* buffer, uint64_t receivedAtUs) {
                          : deviceNameHandler(&buffer[PACKET_HEADER_SIZE + 1],
                                              length);
     queueCommandAck(seq, CONTROL_DEVICE_NAME, result);
+    return;
+  }
+  if (fieldMask == CONTROL_UNPAIR) {
+    bool forgotten = unpairHandler && unpairHandler();
+    queueCommandAck(seq, CONTROL_UNPAIR,
+                    forgotten ? COMMAND_ACK_SUCCESS : COMMAND_ACK_REJECTED);
     return;
   }
   if (fieldMask == CONTROL_IDENTIFY) {

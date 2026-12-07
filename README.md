@@ -42,20 +42,29 @@ Driver Station disabled and open the simulator's **XRP Bluetooth** window.
 
 1. Select the advertised XRP. Hold its **USER** button for two seconds and
    release it when the onboard LED blinks slowly.
-2. Click **Connect**. When the XRP LED blinks rapidly, press and release
+2. Click **Pair & Connect** (or **Connect or Pair** if the computer cannot
+   report the bond state). When the XRP LED blinks rapidly, press and release
    **USER** again to approve the pending laptop. Each prompt lasts 20 seconds.
 3. Once connected, enable the robot from the Driver Station. Each new control
    session requires a disabled update before its first enable. The approval
    press is consumed by the firmware.
 
-Subsequent connections use the stored Bluetooth bond. Windows and macOS use
+For a paired XRP, click **Connect**. Reconnection uses the stored Bluetooth bond. Windows and macOS use
 GATT. Linux prefers LE L2CAP on PSM `0x0081` and falls back to GATT. Both
 transports require encryption before exchanging robot data.
 
-To change laptops, hold **USER** while resetting the XRP. Keep holding it for
+To change laptops while connected, click **Unpair** in the XRP Bluetooth
+window and confirm the XRP shown. The robot disables its outputs, forgets
+the laptop, and disconnects. On Linux and Windows the simulator then removes
+the computer's bond. On macOS, finish by choosing **Forget This Device** for
+the XRP in **System Settings > Bluetooth**. A new laptop can now enroll using
+the USER button.
+
+If the original laptop is unavailable, hold **USER** while resetting the XRP. Keep holding it for
 five seconds after calibration, until the slow blink stops, then release it.
 The old laptop's key is now erased. If a laptop remembers the previous bond,
-remove the XRP in its Bluetooth settings before enrolling it again.
+use **Forget on this computer** after scanning on Linux or Windows, or remove
+the XRP in Bluetooth settings before enrolling it again.
 
 The button approves the pending Bluetooth connection. LE Secure Connections
 uses Just Works pairing, so the board cannot display or verify the laptop's
@@ -144,6 +153,7 @@ Control packets sent to the XRP use these field bits:
 | 0-3 | Motor 0-3 | `pwm:i16` |
 | 4-7 | Servo 4-7 | `degrees:u8` |
 | 8 | DIO 0-7 | `presentMask:u8`, `valueMask:u8` |
+| 13 | Unpair | Empty. Must be the only field. The XRP returns a command acknowledgement before closing the encrypted link. |
 | 14 | Identify | No payload; must be the only field |
 | 15 | Device name | `length:u8`, followed by `length` printable ASCII bytes |
 

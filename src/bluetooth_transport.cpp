@@ -53,10 +53,13 @@ uint8_t rxMaxQueueUsed = 0;
 
 uint8_t l2capReceiveBuffer[MAX_PACKET_SIZE];
 hci_con_handle_t leConnectionHandle = HCI_CON_HANDLE_INVALID;
-enum class PairingState { IDLE, WINDOW, PENDING, CONFIRMING, TRUSTED, CLOSING };
+enum class PairingState {
+  IDLE, WINDOW, PENDING, CONFIRMING, TRUSTED, UNPAIRING, CLOSING
+};
 PairingState pairingState = PairingState::IDLE;
 constexpr uint32_t ENROLL_HOLD_MS = 2000;
 constexpr uint32_t FORGET_HOLD_MS = 5000;
+constexpr uint32_t UNPAIR_ACK_MS = 500;
 constexpr uint32_t PAIRING_TIMEOUT_MS = 20000;
 constexpr uint32_t DEBOUNCE_MS = 40;
 uint32_t pairingStartedMs;
@@ -71,6 +74,13 @@ bool authorized(hci_con_handle_t handle) {
   return handle == leConnectionHandle && pairingState == PairingState::TRUSTED &&
          gap_encryption_key_size(handle) == 16;
 }
+
+bool canSendReply(hci_con_handle_t handle) {
+  return authorized(handle) ||
+         (pairingState == PairingState::UNPAIRING && handle == leConnectionHandle &&
+          gap_encryption_key_size(handle) == 16);
+}
+
 uint16_t l2capChannelId = 0;
 uint16_t pendingL2capChannelId = 0;
 uint32_t connectionGeneration = 0;
@@ -329,7 +339,7 @@ void sendPendingL2capPacket() {
     return;
   }
 
-  if (l2capChannelId == 0 || !authorized(l2capConnectionHandle)) {
+  if (l2capChannelId == 0 || !canSendReply(l2capConnectionHandle)) {
     return;
   }
 
@@ -363,7 +373,7 @@ void sendPendingGattNotification() {
   }
 
   hci_con_handle_t handle = effectiveGattHandle();
-  if (!authorized(handle) || !gattNotificationsEnabled ||
+  if (!canSendReply(handle) || !gattNotificationsEnabled ||
       txSize > currentGattPayloadMtu()) {
     ++connectionInfo.gattNotificationDrops;
     finishPendingTx();
@@ -1159,6 +1169,8 @@ PairingInput pollPairingButton(bool pressed, bool robotEnabled) {
       for (int i = 0; i < le_device_db_max_count(); ++i) le_device_db_remove(i);
       debug_log::println("[BT] Bond erased; release USER to enroll again");
     }
+  } else if (pairingState == PairingState::UNPAIRING) {
+    if (now - pairingStartedMs >= UNPAIR_ACK_MS) rejectSecurity("bond forgotten");
   } else if (pairingState == PairingState::PENDING) {
     if (robotEnabled || now - pairingStartedMs >= PAIRING_TIMEOUT_MS) {
       rejectSecurity("approval timed out", true);
@@ -1315,9 +1327,38 @@ ReceiveResult readPacket(uint32_t& session, ReceivedPacket& packet,
   return ReceiveResult::ACCEPTED;
 }
 
-bool sendPacket(const char* buffer, size_t packetSize) {
+bool forgetBond(uint32_t session) {
   BluetoothLock lock;
-  if (!authorized(leConnectionHandle)) return false;
+  if (session != connectionGeneration || !authorized(leConnectionHandle)) {
+    return false;
+  }
+  int index = sm_le_device_index(leConnectionHandle);
+  if (index < 0) return false;
+  int type;
+  bd_addr_t address;
+  le_device_db_info(index, &type, address, nullptr);
+  if (type == BD_ADDR_TYPE_UNKNOWN) return false;
+  gap_delete_bonding(static_cast<bd_addr_type_t>(type), address);
+  le_device_db_info(index, &type, nullptr, nullptr);
+  if (type != BD_ADDR_TYPE_UNKNOWN) return false;
+
+  clearRxQueue();
+  finishPendingTx();
+  pairingState = PairingState::UNPAIRING;
+  pairingStartedMs = millis();
+  return true;
+}
+
+bool sendPacket(const char* buffer, size_t packetSize,
+                std::optional<uint32_t> unpairSession) {
+  BluetoothLock lock;
+  if (unpairSession) {
+    if (*unpairSession != connectionGeneration || !canSendReply(leConnectionHandle)) {
+      return false;
+    }
+  } else if (!authorized(leConnectionHandle)) {
+    return false;
+  }
   ++connectionInfo.statusSendAttempts;
   connectionInfo.lastStatusPacketSize = packetSize;
 

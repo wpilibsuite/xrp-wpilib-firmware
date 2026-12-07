@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <optional>
+
 namespace bluetooth_transport {
 
 struct AdvertisementDiagnostics {
@@ -118,6 +120,10 @@ enum class ReceiveResult { EMPTY, SESSION_CHANGED, IGNORED, ACCEPTED };
 // Apply hardware commands after readPacket returns ACCEPTED.
 ReceiveResult readPacket(uint32_t& session, ReceivedPacket& packet,
                          bool (*accept)(char*, int, uint64_t));
-bool sendPacket(const char* buffer, size_t packetSize);
+// Revoke the peer that submitted the command, keeping its encrypted reply
+// route open briefly for the final acknowledgement.
+bool forgetBond(uint32_t session);
+bool sendPacket(const char* buffer, size_t packetSize,
+                std::optional<uint32_t> unpairSession = std::nullopt);
 
 }  // namespace bluetooth_transport

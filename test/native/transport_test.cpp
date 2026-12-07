@@ -16,6 +16,7 @@ void loop();
 void sendData();
 bool shouldSendCommandAck(unsigned long now);
 void updateStatusFile();
+bool handleUnpairRequest();
 uint8_t handleBluetoothDeviceNameRequest(const char*, size_t);
 extern char DEFAULT_BLUETOOTH_NAME_SUFFIX[20];
 extern char CHIP_ID[20];
@@ -211,6 +212,15 @@ int le_device_db_max_count() { return 1; }
 void le_device_db_remove(int index) {
   assert(index == 0);
   bondStored = bondApproved = false;
+}
+void le_device_db_info(int index, int* type, bd_addr_t address, sm_key_t) {
+  assert(index == 0);
+  *type = bondStored ? BD_ADDR_TYPE_LE_RANDOM : BD_ADDR_TYPE_UNKNOWN;
+  if (address) std::memset(address, 42, 6);
+}
+void gap_delete_bonding(bd_addr_type_t type, bd_addr_t address) {
+  assert(type == BD_ADDR_TYPE_LE_RANDOM && address[0] == 42);
+  le_device_db_remove(0);
 }
 int sm_le_device_index(hci_con_handle_t handle) {
   return handle == connection && bondStored ? 0 : -1;
@@ -458,13 +468,14 @@ int main() {
     return pollPairingButton(pressed, false);
   };
   auto arm = [&] {
+    auto initialConfirmations = confirmations;
     button(false);
     button(false, 50);
     button(true);
     assert(button(true, 2000).overrideLed);
     connectGatt();
     securityEvent(SM_EVENT_JUST_WORKS_REQUEST, 1);
-    assert(!button(true, 100).userButton && confirmations == 0);
+    assert(!button(true, 100).userButton && confirmations == initialConfirmations);
   };
   arm();
   button(false);
@@ -902,6 +913,48 @@ int main() {
   completeL2cap();
   assert(sentL2cap.back().size() == normalStatusSize);
   assert(!wpilib_protocol::commandAckPending());
+
+  // Unpair is bound to the submitting session. Its ACK is the last data the
+  // old link can receive, even if an enable was already queued behind it.
+  disconnect();
+  connectLe();
+  reconnectBond();
+  incomingL2cap();
+  openL2cap();
+  assert(!forgetBond(connectionSession() - 1) && bondStored);
+  wpilib_protocol::setUnpairHandler(handleUnpairRequest);
+  control(0, 0);
+  control(1);
+  receive({0, 2, 0, 0x20, 0});
+  control(3);
+  loop();
+  assert(!bondStored && !connected() && !xrp::testRobotEnabled);
+  assert(!xrp::testImuEnabled && !sendPacket("x", 1));
+  sendData();
+  completeL2cap();
+  const auto& unpairAck = sentL2cap.back();
+  assert(unpairAck.size() == 10);
+  const std::vector<uint8_t> expected = {1, 0x10, 0, 0, 2, 0x20, 0, 0};
+  assert(std::equal(expected.begin(), expected.end(), unpairAck.begin() + 2));
+  assert(write(controlHandle, {0, 4, 1, 0, 0}) == ATT_ERROR_INSUFFICIENT_AUTHORIZATION);
+  assert(!sendPacket("x", 1, connectionSession() - 1));
+  testMicros += 500000;
+  loop();
+  disconnect();
+  connectLe();
+  encrypted = true;
+  securityEvent(SM_EVENT_REENCRYPTION_COMPLETE, ERROR_CODE_SUCCESS);
+  assert(!connected());
+  disconnect();
+  arm();
+  button(false);
+  button(false, 50);
+  button(true);
+  button(true, 50);
+  assert(confirmations == 2);
+  encrypted = bondStored = true;
+  securityEvent(SM_EVENT_PAIRING_COMPLETE, ERROR_CODE_SUCCESS);
+  assert(connected());
 
   // Each new ACK gets the full repeat interval, including a new command near
   // expiry of a previous NACK. Failed saves must leave outputs disabled.
