@@ -35,6 +35,7 @@ char CHIP_ID[20];
 char DEFAULT_BLUETOOTH_NAME_SUFFIX[20];
 
 bluetooth_transport::ReceivedPacket controlPacket;
+bool reportedUserButton = false;
 
 // Serial diagnostics
 unsigned long _lastMessageStatusPrint = 0;
@@ -185,7 +186,7 @@ void sendData() {
 
   // DIO (currently just the button)
   fieldMask |= wpilib_protocol::STATUS_DIO;
-  ptr += wpilib_protocol::writeDIOData(0x01, xrp::isUserButtonPressed() ? 0x01 : 0x00,
+  ptr += wpilib_protocol::writeDIOData(0x01, reportedUserButton ? 0x01 : 0x00,
                                  buffer, ptr);
 
   // Gyro and accel data
@@ -310,12 +311,6 @@ void updateLoopTime(unsigned long loopStart) {
   _avgLoopTimeUs = (totalTime + loopTime) / _loopTimeMeasurementCount;
 }
 
-void setupBluetoothTransport() {
-  bluetooth_transport::begin(BLUETOOTH_DEVICE_NAME);
-
-  debug_log::println("[BT] Bluetooth transport ready");
-}
-
 void setup() {
   // Start Serial port for logging
   Serial.begin(115200);
@@ -349,6 +344,7 @@ void setup() {
 
   // MUST BE BEFORE imuCalibrate (has digitalWrites) and Bluetooth startup
   xrp::robotInit();
+  bool buttonAtBoot = xrp::isUserButtonPressed();
 
   // Initialize IMU
   debug_log::println("[IMU] Initializing IMU");
@@ -361,7 +357,9 @@ void setup() {
   updateStatusFile();
 
   // Setup Bluetooth transport
-  setupBluetoothTransport();
+  bluetooth_transport::begin(BLUETOOTH_DEVICE_NAME,
+                             buttonAtBoot && xrp::isUserButtonPressed());
+  debug_log::println("[BT] Bluetooth transport ready");
 
   // NOTE: For now, we'll force init the reflectance sensor
   // TODO Enable this via configuration
@@ -395,6 +393,10 @@ void loop() {
   unsigned long loopStartTime = micros();
 
   checkControlTimeout();
+  auto input = bluetooth_transport::pollPairingButton(xrp::isUserButtonPressed(),
+                                                       xrp::robotEnabled());
+  reportedUserButton = input.userButton;
+  xrp::setPairingLed(input.overrideLed, input.ledOn);
   static uint32_t session = 0;
   // Bound work so sustained control traffic cannot starve outputs or reboot.
   constexpr unsigned MAX_CONTROL_PACKETS_PER_LOOP = 16;
@@ -404,7 +406,7 @@ void loop() {
                                                   acceptControlPacket);
     if (result == ReceiveResult::EMPTY) break;
     if (result == ReceiveResult::SESSION_CHANGED) {
-      wpilib_protocol::resetState();
+      wpilib_protocol::startControlSession();
       wpilib_protocol::clearCommandAck();
       _commandAckUntilMs = 0;
       xrp::robotSetEnabled(false);

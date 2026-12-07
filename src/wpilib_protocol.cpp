@@ -13,6 +13,7 @@ uint16_t lastControlSeq = 0;
 uint64_t lastControlPacketMicros = 0;
 uint8_t lastControlByte = 0;
 bool receivedControlPacket = false;
+bool needsDisabledControl = true;
 uint16_t commandAckControlSeq = 0;
 uint16_t commandAckControlFieldMask = 0;
 uint8_t commandAckResult = COMMAND_ACK_REJECTED;
@@ -135,6 +136,11 @@ bool resetIfControlExpired() {
   return true;
 }
 
+void startControlSession() {
+  resetState();
+  needsDisabledControl = true;
+}
+
 uint8_t lastControlByteReceived() { return lastControlByte; }
 
 bool commandAckPending() { return pendingCommandAck; }
@@ -169,10 +175,13 @@ bool acceptPacket(char* buffer, int size, uint64_t receivedAtUs) {
     }
   } else if (fieldMask == CONTROL_IDENTIFY) {
     if (size != PACKET_HEADER_SIZE) return false;
-  } else if (hasField(fieldMask, CONTROL_DEVICE_NAME | CONTROL_IDENTIFY) ||
-             size != expectedControlPacketSize(fieldMask) ||
-             !_dsWatchdog.isFresh(receivedAtUs)) {
-    return false;
+  } else {
+    if (hasField(fieldMask, CONTROL_DEVICE_NAME | CONTROL_IDENTIFY) ||
+        size != expectedControlPacketSize(fieldMask) ||
+        !_dsWatchdog.isFresh(receivedAtUs) ||
+        (needsDisabledControl && buffer[2] != 0)) {
+      return false;
+    }
   }
   return controlSequence.accept(seq);
 }
@@ -197,6 +206,7 @@ void applyAcceptedPacket(char* buffer, uint64_t receivedAtUs) {
   // Releasing the Bluetooth lock can run pending radio work.
   if (!_dsWatchdog.isFresh(receivedAtUs)) return;
   uint8_t ctrl = buffer[2];
+  if (ctrl == 0) needsDisabledControl = false;
   lastControlSeq = seq;
   lastControlPacketMicros = receivedAtUs;
   lastControlByte = ctrl;

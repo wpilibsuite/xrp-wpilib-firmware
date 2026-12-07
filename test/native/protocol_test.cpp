@@ -34,9 +34,11 @@ uint8_t renameHandler(const char *, size_t) {
 }
 int main() {
   testMicros = 0;
-  resetState();
+  startControlSession();
   clearCommandAck();
   assert(!dsWatchdogActive());
+  assert(!process(packet(0)));
+  assert(process(packet(65535, 0, {}, 0)));
   assert(process(packet(0)));
   assert(dsWatchdogActive() && xrp::testRobotEnabled);
   assert(!process(packet(0)));

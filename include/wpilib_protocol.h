@@ -61,6 +61,7 @@ void setDeviceNameHandler(DeviceNameHandler handler);
 bool acceptPacket(char* buffer, int size, uint64_t receivedAtUs);
 void applyAcceptedPacket(char* buffer, uint64_t receivedAtUs);
 void resetState();
+void startControlSession();
 bool resetIfControlExpired();
 uint8_t lastControlByteReceived();
 bool commandAckPending();

@@ -21,7 +21,9 @@ inline void robotInit() {}
 inline uint8_t robotPeriodic() { ++testPeriodicCalls; return 0; }
 inline int readEncoderRaw(int) { return testEncoderCount; }
 inline unsigned readEncoderPeriod(int) { return testEncoderPeriod; }
-inline bool isUserButtonPressed() { return false; }
+inline bool testUserButton = false;
+inline bool isUserButtonPressed() { return testUserButton; }
+inline void setPairingLed(bool, bool) {}
 inline bool testReflectanceInitialized = false;
 inline bool testRangefinderInitialized = false;
 inline bool reflectanceInitialized() { return testReflectanceInitialized; }

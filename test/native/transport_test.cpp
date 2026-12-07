@@ -29,6 +29,8 @@ extern "C" const unsigned char* GetResource_VERSION(size_t* len) {
 extern "C" {
 #include "ble/att_db_util.h"
 #include "ble/att_server.h"
+#include "ble/le_device_db.h"
+#include "ble/sm.h"
 #include "btstack_event.h"
 #include "gap.h"
 #include "hci.h"
@@ -44,6 +46,11 @@ namespace {
 btstack_packet_handler_t hciHandler;
 btstack_packet_handler_t attHandler;
 btstack_packet_handler_t channelHandler;
+btstack_packet_handler_t securityHandler;
+bool encrypted = false;
+bool bondStored = false;
+bool bondApproved = false;
+unsigned confirmations = 0;
 att_service_handler_t* service;
 btstack_context_callback_registration_t* notifyCallback = nullptr;
 constexpr uint16_t connection = 0x40;
@@ -138,6 +145,7 @@ int write(uint16_t attribute, std::vector<uint8_t> value,
 }
 void disconnect(uint16_t handle = connection) {
   if (handle == connection) {
+    encrypted = false;
     // BTstack releases per-connection callback lists and SDUs on disconnect.
     borrowedSdu = nullptr;
     notifyCallback = nullptr;
@@ -146,6 +154,18 @@ void disconnect(uint16_t handle = connection) {
   emit(hciHandler,
        {HCI_EVENT_DISCONNECTION_COMPLETE, 0, 0, static_cast<uint8_t>(handle),
         static_cast<uint8_t>(handle >> 8), 0x13});
+}
+void securityEvent(uint8_t eventType, uint8_t detail, uint16_t handle = connection) {
+  std::vector<uint8_t> event(13);
+  event[0] = eventType;
+  little_endian_store_16(event.data(), 2, handle);
+  event[11] = detail;
+  emit(securityHandler, event);
+}
+void reconnectBond() {
+  encrypted = true;
+  securityEvent(SM_EVENT_REENCRYPTION_COMPLETE, ERROR_CODE_SUCCESS);
+  assert(bluetooth_transport::connected());
 }
 void receive(std::initializer_list<uint8_t> bytes) {
   std::vector<uint8_t> value(bytes);
@@ -169,6 +189,67 @@ void rename(uint16_t seq, const std::string& name) {
 
 // Fake implementations keep the actual library signatures checked by C++.
 extern "C" {
+void sm_set_io_capabilities(io_capability_t value) {
+  assert(value == IO_CAPABILITY_NO_INPUT_NO_OUTPUT);
+}
+void sm_set_accepted_stk_generation_methods(uint8_t value) {
+  assert(value == SM_STK_GENERATION_METHOD_JUST_WORKS);
+}
+void sm_set_authentication_requirements(uint8_t value) {
+  assert(value == (SM_AUTHREQ_BONDING | SM_AUTHREQ_SECURE_CONNECTION));
+}
+void sm_set_secure_connections_only_mode(bool value) { assert(value); }
+void sm_allow_ltk_reconstruction_without_le_device_db_entry(int value) {
+  assert(value == 0);
+}
+void sm_set_request_security(bool value) { assert(value); }
+void sm_add_event_handler(btstack_packet_callback_registration_t* reg) {
+  securityHandler = reg->callback;
+}
+int le_device_db_count() { return bondStored ? 1 : 0; }
+int le_device_db_max_count() { return 1; }
+void le_device_db_remove(int index) {
+  assert(index == 0);
+  bondStored = bondApproved = false;
+}
+int sm_le_device_index(hci_con_handle_t handle) {
+  return handle == connection && bondStored ? 0 : -1;
+}
+uint8_t gap_encryption_key_size(hci_con_handle_t handle) {
+  return handle == connection && encrypted ? 16 : 0;
+}
+bool gap_secure_connection(hci_con_handle_t handle) {
+  return gap_encryption_key_size(handle) == 16;
+}
+void le_device_db_encryption_get(int index, uint16_t*, uint8_t*, sm_key_t,
+                                 int*, int*, int* approved, int*) {
+  assert(index == 0 && bondStored);
+  *approved = bondApproved;
+}
+void sm_authorization_grant(hci_con_handle_t handle) {
+  requireBluetoothLock();
+  assert(handle == connection);
+  bondApproved = true;
+}
+void sm_bonding_decline(hci_con_handle_t handle) {
+  requireBluetoothLock();
+  assert(handle == connection);
+}
+void sm_just_works_confirm(hci_con_handle_t handle) {
+  requireBluetoothLock();
+  assert(handle == connection && bondApproved);
+  ++confirmations;
+}
+uint16_t att_db_util_add_characteristic_uuid128(const uint8_t*, uint16_t properties,
+                                                uint8_t, uint8_t writePermission,
+                                                uint8_t*, uint16_t) {
+  static uint16_t handle = 10;
+  requireBluetoothLock();
+  assert(properties & ATT_PROPERTY_DYNAMIC);
+  assert(writePermission == ATT_SECURITY_ENCRYPTED);
+  handle += 3;
+  return handle;
+}
 void little_endian_store_16(uint8_t* buffer, uint16_t pos, uint16_t value) {
   buffer[pos] = value;
   buffer[pos + 1] = value >> 8;
@@ -242,7 +323,8 @@ uint8_t att_server_notify(hci_con_handle_t, uint16_t, const uint8_t* data,
   return ERROR_CODE_SUCCESS;
 }
 uint8_t l2cap_cbm_register_service(btstack_packet_handler_t handler, uint16_t,
-                                   gap_security_level_t) {
+                                   gap_security_level_t security) {
+  assert(security == LEVEL_2);
   requireBluetoothLock();
   channelHandler = handler;
   return ERROR_CODE_SUCCESS;
@@ -340,7 +422,7 @@ int main() {
   updateStatusFile();
   assert(LittleFS.writeOpens == writes);
 
-  begin("WPIXRP-1234567890123456789");
+  begin("WPIXRP-1234567890123456789", false);
   const auto ad = advertisementDiagnostics();
   assert(ad.advertisingDataLength == 31 && !ad.advertisingDataOverflow);
   assert(ad.scanResponseDataLength == 24 && !ad.scanResponseDataOverflow);
@@ -355,11 +437,88 @@ int main() {
     assert(LittleFS.writeOpens == writes);
   }
   connectGatt();
-  assert(connected());
+  assert(!connected());
   const auto handles = connectionDiagnostics();
-  const auto session = connectionSession();
   const auto controlHandle = handles.gattControlValueHandle;
   const auto cccHandle = handles.gattStatusCccHandle;
+  assert(write(controlHandle, {0, 1, 1, 0, 0}) == ATT_ERROR_INSUFFICIENT_AUTHORIZATION);
+  assert(write(cccHandle, {1, 0}) == ATT_ERROR_INSUFFICIENT_AUTHORIZATION);
+  incomingL2cap();
+  assert(declines == 1 && accepts == 0);
+  declines = 0;
+  openL2cap();
+  receive({0, 1, 1, 0, 0});
+  assert(connectionDiagnostics().rxQueueUsed == 0 && !sendPacket("status", 6));
+  securityEvent(SM_EVENT_JUST_WORKS_REQUEST, 1);
+  assert(disconnectedHandle == connection && confirmations == 0);
+  disconnect();
+
+  auto button = [](bool pressed, unsigned elapsedMs = 0) {
+    testMicros += elapsedMs * 1000;
+    return pollPairingButton(pressed, false);
+  };
+  auto arm = [&] {
+    button(false);
+    button(false, 50);
+    button(true);
+    assert(button(true, 2000).overrideLed);
+    connectGatt();
+    securityEvent(SM_EVENT_JUST_WORKS_REQUEST, 1);
+    assert(!button(true, 100).userButton && confirmations == 0);
+  };
+  arm();
+  button(false);
+  button(false, 20000);
+  button(true);
+  button(true, 50);
+  assert(!connected() && confirmations == 0);
+  disconnect();
+  arm();
+  disconnect();  // A tap cannot approve a new link with the same HCI handle.
+  connectGatt();
+  button(false);
+  button(false, 50);
+  button(true);
+  button(true, 50);
+  assert(confirmations == 0);
+  disconnect();
+  arm();
+  button(false);
+  button(false, 50);
+  button(true);
+  assert(!button(true, 50).userButton && confirmations == 1);
+  assert(!connected() && !sendPacket("status", 6));
+  encrypted = true;
+  assert(write(cccHandle, {1, 0}) == 0);
+  assert(!sendPacket("status", 6));
+  assert(write(controlHandle, {0, 1, 1, 0, 0}) == ATT_ERROR_INSUFFICIENT_AUTHORIZATION);
+  bondStored = true;
+  securityEvent(SM_EVENT_PAIRING_COMPLETE, ERROR_CODE_SUCCESS);
+  assert(connected() && !button(true, 50).userButton);
+  button(false);
+  button(false, 50);
+  assert(button(true).userButton);
+  assert(write(controlHandle, {0, 1, 1, 0, 0}) == 0);
+  loop();
+  assert(!xrp::testRobotEnabled && !wpilib_protocol::dsWatchdogActive());
+  disconnect();
+  connectGatt();
+  encrypted = true;
+  bondApproved = false;
+  securityEvent(SM_EVENT_REENCRYPTION_COMPLETE, ERROR_CODE_SUCCESS);
+  assert(!connected());  // A stored, unapproved key cannot control the XRP.
+  disconnect();
+  connectGatt();
+  bondApproved = true;
+  reconnectBond();
+  assert(write(controlHandle, {0, 1, 1, 0, 0}) == 0);
+  encrypted = false;
+  emit(hciHandler, {HCI_EVENT_ENCRYPTION_CHANGE, 0, 0, connection, 0, 0});
+  assert(!connected() && connectionDiagnostics().rxQueueUsed == 0);
+  disconnect();
+  connectGatt();
+  reconnectBond();
+  const auto session = connectionSession();
 
   // Foreign peers and invalid writes cannot alter subscription or receive
   // state.
@@ -545,6 +704,7 @@ int main() {
   assert(connectionSession() == session && connected());
   disconnect();
   connectGatt();
+  reconnectBond();
   assert(connectionSession() != session && connected());
   assert(readRaw() == ReceiveResult::SESSION_CHANGED);
   assert(readRaw() == ReceiveResult::EMPTY);
@@ -583,8 +743,10 @@ int main() {
     disconnect();
     connectLe();
     connectGatt();
+    reconnectBond();
     incomingL2cap();
     openL2cap();
+    control(static_cast<uint16_t>(oldSeq - 1), 0);
     control(oldSeq);
     loop();
     assert(xrp::testRobotEnabled && wpilib_protocol::dsWatchdogActive());
@@ -595,6 +757,7 @@ int main() {
     disconnect();
     connectGatt();
     connectLe();
+    reconnectBond();
     incomingL2cap();
     openL2cap();
     assert(connectionSession() != oldSession);
@@ -616,8 +779,10 @@ int main() {
   }
 
   connectLe();
+  reconnectBond();
   incomingL2cap();
   openL2cap();
+  control(99, 0);
   control(100);
   loop();
   assert(xrp::testRobotEnabled);
@@ -742,10 +907,12 @@ int main() {
   // expiry of a previous NACK. Failed saves must leave outputs disabled.
   disconnect();
   connectLe();
+  reconnectBond();
   incomingL2cap();
   openL2cap();
   std::strcpy(DEFAULT_BLUETOOTH_NAME_SUFFIX, "AAAA-BBBB");
   wpilib_protocol::setDeviceNameHandler(handleBluetoothDeviceNameRequest);
+  control(0, 0);
   control(1);
   loop();
   LittleFS.failOpen = true;
@@ -786,5 +953,14 @@ int main() {
   loop();
   assert(rp2040.restarts == 1 && !xrp::testRobotEnabled);
   assert(!shouldSendCommandAck(millis()));
+  disconnect();
+  begin("WPIXRP-test", true);
+  assert(button(true, 4999).overrideLed && bondStored);
+  button(true, 1);
+  assert(!bondStored && !connected());
+  connectGatt();
+  encrypted = true;
+  securityEvent(SM_EVENT_REENCRYPTION_COMPLETE, ERROR_CODE_SUCCESS);
+  assert(!connected());
   std::puts("transport and firmware loop tests passed");
 }

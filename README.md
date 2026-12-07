@@ -35,7 +35,31 @@ Upon boot up, the following will happen:
 
 For ideal use, the XRP should be placed on a flat surface prior to power up, and if necessary, users can hit the reset button to restart the firmware and IMU calibration process.
 
-Select the advertised name in the simulator's **XRP Bluetooth** window. The WPILib client uses GATT on Windows and macOS. On Linux it prefers LE L2CAP on PSM `0x0081` and falls back to GATT.
+### Enroll a laptop
+
+The XRP remembers one laptop across resets. After IMU calibration, leave the
+Driver Station disabled and open the simulator's **XRP Bluetooth** window.
+
+1. Select the advertised XRP. Hold its **USER** button for two seconds and
+   release it when the onboard LED blinks slowly.
+2. Click **Connect**. When the XRP LED blinks rapidly, press and release
+   **USER** again to approve the pending laptop. Each prompt lasts 20 seconds.
+3. Once connected, enable the robot from the Driver Station. Each new control
+   session requires a disabled update before its first enable. The approval
+   press is consumed by the firmware.
+
+Subsequent connections use the stored Bluetooth bond. Windows and macOS use
+GATT. Linux prefers LE L2CAP on PSM `0x0081` and falls back to GATT. Both
+transports require encryption before exchanging robot data.
+
+To change laptops, hold **USER** while resetting the XRP. Keep holding it for
+five seconds after calibration, until the slow blink stops, then release it.
+The old laptop's key is now erased. If a laptop remembers the previous bond,
+remove the XRP in its Bluetooth settings before enrolling it again.
+
+The button approves the pending Bluetooth connection. LE Secure Connections
+uses Just Works pairing, so the board cannot display or verify the laptop's
+identity during first enrollment. Approve only a connection you just started.
 
 The Bluetooth name can also be found by connecting the XRP to a computer, navigating to the PICODISK removable drive and opening the `XRP-Status.txt` file. This file contains the firmware version, chip ID, Bluetooth name, and configuration information. It is checked at startup and rewritten only when its contents change. Live Bluetooth diagnostics are available over USB Serial at 115200 baud.
 

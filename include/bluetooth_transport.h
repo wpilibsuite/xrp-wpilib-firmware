@@ -90,7 +90,15 @@ constexpr unsigned PREFERRED_CONNECTION_INTERVAL_MIN = 6;   // 7.5 ms
 constexpr unsigned PREFERRED_CONNECTION_INTERVAL_MAX = 12;  // 15 ms
 constexpr unsigned PREFERRED_SLAVE_LATENCY = 0;
 
-void begin(const char* deviceName);
+void begin(const char* deviceName, bool userButtonHeldAtBoot);
+struct PairingInput {
+  // Button value visible to the robot program after consuming enrollment gestures.
+  bool userButton;
+  bool overrideLed;
+  bool ledOn;
+};
+// Process the physical USER input on the main loop and select the pairing LED.
+PairingInput pollPairingButton(bool pressed, bool robotEnabled);
 AdvertisementDiagnostics advertisementDiagnostics();
 ConnectionDiagnostics connectionDiagnostics();
 bool connected();

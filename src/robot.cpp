@@ -17,9 +17,11 @@ bool _robotInitialized = false;
 bool _robotEnabled = false;
 IdentifyLed _identifyLed;
 bool _ledOutput = false;
+bool _pairingLedActive = false;
+bool _pairingLedOn = false;
 
 void updateLed() {
-  bool value = _identifyLed.value(millis());
+  bool value = _pairingLedActive ? _pairingLedOn : _identifyLed.value(millis());
   if (value != _ledOutput) {
     _ledOutput = value;
     digitalWrite(XRP_BUILTIN_LED, value ? HIGH : LOW);
@@ -264,6 +266,11 @@ uint8_t robotPeriodic() {
 bool isUserButtonPressed() {
   // This is a pull up circuit, so when pressed, the pin is low
   return digitalRead(BOARD_USER_BUTTON) == LOW;
+}
+
+void setPairingLed(bool active, bool on) {
+  _pairingLedActive = active;
+  _pairingLedOn = on;
 }
 
 void robotSetEnabled(bool enabled) {
