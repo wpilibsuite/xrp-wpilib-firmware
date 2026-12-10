@@ -40,6 +40,11 @@ For ideal use, the XRP should be placed on a flat surface prior to power up, and
 The XRP remembers one laptop across resets. After IMU calibration, leave the
 Driver Station disabled and open the simulator's **XRP Bluetooth** window.
 
+Use this window to discover and pair with the XRP. Do not rely on the XRP
+appearing in your operating system's Bluetooth device list: visibility there
+varies by OS and discovery settings. Its absence from that list does not mean
+the XRP is unavailable to the simulator.
+
 1. Select the advertised XRP. Hold its **USER** button for two seconds and
    release it when the onboard LED blinks slowly.
 2. Click **Pair & Connect** (or **Connect or Pair** if the computer cannot
