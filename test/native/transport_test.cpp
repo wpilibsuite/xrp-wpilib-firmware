@@ -522,6 +522,7 @@ int main() {
   connectGatt();
   bondApproved = true;
   reconnectBond();
+  assert(write(cccHandle, {1, 0}) == 0);
   assert(write(controlHandle, {0, 1, 1, 0, 0}) == 0);
   encrypted = false;
   emit(hciHandler, {HCI_EVENT_ENCRYPTION_CHANGE, 0, 0, connection, 0, 0});
@@ -529,7 +530,6 @@ int main() {
   disconnect();
   connectGatt();
   reconnectBond();
-  const auto session = connectionSession();
 
   // Foreign peers and invalid writes cannot alter subscription or receive
   // state.
@@ -547,11 +547,12 @@ int main() {
          ATT_ERROR_REQUEST_NOT_SUPPORTED);
   assert(write(controlHandle, {1}, connection, ATT_TRANSACTION_MODE_NONE, 1) ==
          ATT_ERROR_INVALID_OFFSET);
-  assert(write(controlHandle, {0, 0, 0, 0, 0}) == 0);
-  loop();
+  assert(write(controlHandle, {0, 0, 0, 0, 0}) == ATT_ERROR_WRITE_NOT_PERMITTED);
   assert(!connectionDiagnostics().gattNotificationsEnabled);
   assert(!sendPacket("abc", 3));
   assert(write(cccHandle, {1, 0}) == 0);
+  assert(write(controlHandle, {0, 0, 0, 0, 0}) == 0);
+  loop();
   updateConnection(connection, 6);
   updateConnection(connection + 1, 12);
   assert(connectionDiagnostics().connectionInterval == 6);
@@ -583,7 +584,7 @@ int main() {
   canSend(cid + 1);
   assert(connectionDiagnostics().txCanSendRequested);
   assert(write(cccHandle, {0, 0}) == 0);
-  assert(write(controlHandle, {0, 1, 0, 0, 0}) == 0);
+  assert(write(controlHandle, {0, 1, 0, 0, 0}) == ATT_ERROR_WRITE_NOT_PERMITTED);
   loop();
   assert(!connectionDiagnostics().gattNotificationsEnabled);
   assert(!sendPacket("unsubscribed", 12));
@@ -606,6 +607,14 @@ int main() {
   openL2cap();
   control(2, 0);
   loop();  // An accepted L2CAP control selects it for status replies.
+  auto l2capSession = connectionSession();
+  assert(write(controlHandle, {0, 3, 1, 0, 0}) == 0);
+  control(3, 0);
+  assert(write(cccHandle, {0, 0}) == 0);
+  assert(connectionSession() == l2capSession && connectionDiagnostics().rxQueueUsed == 1);
+  loop();
+  assert(!xrp::testRobotEnabled && wpilib_protocol::dsWatchdogActive());
+  assert(write(cccHandle, {1, 0}) == 0);
 
   // BTstack borrows A across calls; coalescing B/C must not corrupt A.
   assert(sendPacket("AAAAA", 5));
@@ -634,7 +643,7 @@ int main() {
   // LE link without closing L2CAP. New replies must follow GATT controls.
   assert(sendPacket("L2 in flight", 12));
   assert(sendPacket("L2 pending", 10));
-  assert(write(controlHandle, {0, 3, 0, 0, 0}) == 0);
+  assert(write(controlHandle, {0, 4, 0, 0, 0}) == 0);
   loop();
   control(2, 0);  // Stale on the abandoned channel.
   receive({0, 4, 0, 0, 1});  // Truncated motor field.
@@ -660,24 +669,40 @@ int main() {
          {'G', 'A', 'T', 'T', ' ', 'p', 'e', 'n', 'd', 'i', 'n', 'g'}));
 
   // Closing the abandoned CoC preserves the active GATT session, including
-  // commands interleaved with unread L2CAP traffic and an explicit unsubscribe.
-  assert(write(controlHandle, {0, 4, 1, 0, 0}) == 0);
+  // commands interleaved with unread L2CAP traffic.
+  assert(write(controlHandle, {0, 5, 1, 0, 0}) == 0);
   loop();
   assert(xrp::testRobotEnabled);
-  assert(write(cccHandle, {0, 0}) == 0);
-  assert(!sendPacket("unsubscribed", 12));
   auto gattSession = connectionSession();
   auto identifies = xrp::testIdentifyCalls;
   control(20, 0);
-  assert(write(controlHandle, {0, 5, 0, 0x40, 0}) == 0);
-  control(21, 0);
   assert(write(controlHandle, {0, 6, 0, 0x40, 0}) == 0);
+  control(21, 0);
+  assert(write(controlHandle, {0, 7, 0, 0x40, 0}) == 0);
   emit(channelHandler, {L2CAP_EVENT_CHANNEL_CLOSED, 0, cid, 0});
   assert(connectionSession() == gattSession && disconnectedHandle != connection);
   assert(connectionDiagnostics().rxQueueUsed == 2);
   loop();
   assert(xrp::testRobotEnabled && xrp::testIdentifyCalls == identifies + 2);
+  // An application can disconnect and resubscribe on the same LE link.
+  // Flush even a queued disable so it cannot arm the next application.
+  assert(write(controlHandle, {0, 8, 0, 0, 0}) == 0);
+  assert(write(cccHandle, {0, 0}) == 0);
+  assert(!sendPacket("unsubscribed", 12));
+  assert(connectionSession() != gattSession && connectionDiagnostics().rxQueueUsed == 0);
+  loop();
+  assert(!xrp::testRobotEnabled && !wpilib_protocol::dsWatchdogActive());
+  assert(write(controlHandle, {0, 0, 0, 0, 0}) == ATT_ERROR_WRITE_NOT_PERMITTED);
+  testMicros += 600000;
   assert(write(cccHandle, {1, 0}) == 0);
+  assert(write(controlHandle, {0, 1, 1, 0, 0}) == 0);
+  loop();
+  assert(!xrp::testRobotEnabled && !wpilib_protocol::dsWatchdogActive());
+  assert(write(controlHandle, {0, 1, 0, 0, 0}) == 0);
+  assert(write(controlHandle, {0, 2, 1, 0, 0}) == 0);
+  loop();
+  assert(xrp::testRobotEnabled);
+  const auto session = connectionSession();
   incomingL2cap();
   openL2cap();
 

@@ -143,11 +143,11 @@ void clearRxQueue() {
   rxMaxQueueUsed = 0;
 }
 
-// A GATT fallback can already be receiving controls when the old CoC closes.
-void discardL2capPackets() {
+// Closing an unused bearer must preserve packets from the controlling one.
+void discardPacketsFrom(Transport transport) {
   uint8_t dest = rxReadIndex;
   for (uint8_t i = rxReadIndex; i != rxWriteIndex; i = nextQueueIndex(i)) {
-    if (rxQueue[i].transport == Transport::TRANSPORT_GATT) {
+    if (rxQueue[i].transport != transport) {
       if (dest != i) rxQueue[dest] = rxQueue[i];
       dest = nextQueueIndex(dest);
     }
@@ -251,6 +251,19 @@ void clearL2capConnection() {
   clearPendingTxFor(Transport::TRANSPORT_L2CAP);
   if (activeTransport == Transport::TRANSPORT_L2CAP) {
     activeTransport = Transport::TRANSPORT_NONE;
+  }
+}
+
+void endGattSubscription() {
+  gattNotificationsEnabled = false;
+  clearPendingTxFor(Transport::TRANSPORT_GATT);
+  if (activeTransport == Transport::TRANSPORT_GATT) {
+    // A host can retain the LE link across application reconnects.
+    ++connectionGeneration;
+    activeTransport = Transport::TRANSPORT_NONE;
+    clearRxQueue();
+  } else {
+    discardPacketsFrom(Transport::TRANSPORT_GATT);
   }
 }
 
@@ -720,6 +733,7 @@ int handleGattWrite(hci_con_handle_t handle, uint16_t attributeHandle,
   }
 
   if (attributeHandle == gattControlValueHandle) {
+    if (!gattNotificationsEnabled) return ATT_ERROR_WRITE_NOT_PERMITTED;
     ++connectionInfo.gattControlPacketsReceived;
     if (bufferSize == 0 || bufferSize > MAX_PACKET_SIZE) {
       return ATT_ERROR_INVALID_ATTRIBUTE_VALUE_LENGTH;
@@ -739,14 +753,14 @@ int handleGattWrite(hci_con_handle_t handle, uint16_t attributeHandle,
       return ATT_ERROR_VALUE_NOT_ALLOWED;
     }
     ++connectionInfo.gattCccdWrites;
-    gattNotificationsEnabled = configuration != 0;
-    debug_log::log("[BT] GATT status notifications %s\n",
-                  gattNotificationsEnabled ? "enabled" : "disabled");
-    if (!gattNotificationsEnabled) {
-      clearPendingTxFor(Transport::TRANSPORT_GATT);
+    if (configuration == 0) {
+      endGattSubscription();
     } else {
+      gattNotificationsEnabled = true;
       requestCanSend();
     }
+    debug_log::log("[BT] GATT status notifications %s\n",
+                  gattNotificationsEnabled ? "enabled" : "disabled");
     return 0;
   }
 
@@ -925,6 +939,7 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
           hci_con_handle_t handle = att_event_disconnected_get_handle(packet);
           if (handle == gattConnectionHandle) {
             debug_log::println("[BT] GATT disconnected");
+            endGattSubscription();
             clearGattConnection();
           }
           restartAdvertisingIfIdle("GATT disconnect");
@@ -1061,7 +1076,7 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
           if (wasPacketChannel) {
             bool gattOwnsControl = activeTransport == Transport::TRANSPORT_GATT;
             if (gattOwnsControl) {
-              discardL2capPackets();
+              discardPacketsFrom(Transport::TRANSPORT_L2CAP);
             } else {
               ++connectionGeneration;
               clearRxQueue();
