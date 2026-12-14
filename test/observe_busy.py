@@ -25,16 +25,17 @@ def observe(args):
         if not str(path).startswith("/org/bluez/" + args.adapter + "/dev_"):
             return
         data = bytes(props.get("ServiceData", {}).get(XRP, []))
-        if not (6 <= len(data) <= 13 and data[0] == 1):
+        if not (5 <= len(data) <= 13 and data[0] == 1):
+            return
+        if any(c < 0x20 or c > 0x7E for c in data[5:]):
             return
         board = data[1:5].hex()
-        label = data[5:].decode("ascii", "replace")
+        label = data[5:].decode("ascii")
         if args.board and args.board.lower().replace("-", "") != board:
             return
         received += 1
-        print(
-            f"{time.time():.3f} {board[:4]}-{board[4:]} in use by {label!r}", flush=True
-        )
+        usage = f"in use by {label!r}" if label else "in use"
+        print(f"{time.time():.3f} {board[:4]}-{board[4:]} {usage}", flush=True)
 
     def changed(interface, props, invalidated, path=None):
         if interface == "org.bluez.Device1":

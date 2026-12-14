@@ -1,13 +1,14 @@
 #pragma once
 
-// Experimental builds only. Called with the Bluetooth lock held.
-namespace busy_probe {
+// Internal to bluetooth_transport.cpp. All operations hold the Bluetooth lock.
+namespace busy_advertising {
 
 // LE Read Supported States has no arguments. The bundled BTstack command
 // descriptor incorrectly specifies a connection handle.
 constexpr hci_cmd_t READ_STATES{HCI_OPCODE_HCI_LE_READ_SUPPORTED_STATES, ""};
+constexpr uint8_t ADV_SCAN = 2;
 constexpr uint8_t ADV_NONCONN = 3;
-constexpr uint16_t BUSY_INTERVAL = 400;  // 250 ms in 0.625 ms units.
+constexpr uint16_t BUSY_INTERVAL = 1600;  // 1 s in 0.625 ms units.
 constexpr uint16_t IDLE_INTERVAL = 0x30;  // Arduino-Pico BTstack.setup().
 constexpr uint8_t UNKNOWN = 0xff;
 bool requested = false;
@@ -19,7 +20,14 @@ uint8_t dataStatus = UNKNOWN;
 uint8_t enableStatus = UNKNOWN;
 uint8_t beacon[31]{};
 
-void poll() {
+uint8_t scanName[31]{};
+char label[8]{};
+size_t labelLength = 0;
+#ifdef XRP_BUSY_PROBE
+bool paused = false;
+#endif
+
+void readCapabilities() {
   if (requested || hci_get_state() != HCI_STATE_WORKING ||
       !hci_can_send_command_packet_now()) return;
   requested = true;
@@ -28,8 +36,9 @@ void poll() {
 }
 
 bool supported() {
-  // Core specification, Vol 4, Part E, 7.8.27, bit 20.
-  return queryStatus == 0 && (states[2] & 0x10);
+  // Core Vol 4, Part E, 7.8.27. Bits 20 and 21 are non-connectable
+  // advertising alongside a peripheral connection, without/with scan replies.
+  return queryStatus == 0 && (states[2] & 0x30);
 }
 
 void commandComplete(const uint8_t* packet, uint16_t size) {
@@ -45,8 +54,8 @@ void commandComplete(const uint8_t* packet, uint16_t size) {
       }
       memcpy(states, result + 1, sizeof(states));
     }
-    debug_log::log("[probe] LE states result=%02x bit20=%d bit21=%d\n",
-                   queryStatus, supported(), !!(states[2] & 0x20));
+    debug_log::log("[BT] LE states result=%02x bit20=%d bit21=%d\n",
+                   queryStatus, !!(states[2] & 0x10), !!(states[2] & 0x20));
     return;
   }
   if (!advertising) return;
@@ -63,11 +72,18 @@ void commandComplete(const uint8_t* packet, uint16_t size) {
     default:
       return;
   }
-  debug_log::log("[probe] Advertising opcode=%04x status=%02x\n", opcode,
-                 result[0]);
+  if (result[0]) {
+    debug_log::log("[BT] Advertising opcode=%04x failed: %02x\n", opcode,
+                   result[0]);
+  }
 }
 
-void stop() {
+void resetSession() {
+  labelLength = 0;
+  memset(label, 0, sizeof(label));
+#ifdef XRP_BUSY_PROBE
+  paused = false;
+#endif
   if (!advertising) return;
   advertising = false;
   BTstack.stopAdvertising();
@@ -77,43 +93,72 @@ void stop() {
                                 7, 0);
 }
 
-void start(const char* label, size_t length) {
-  if (!supported() || !length || length > 8) return;
-  for (size_t i = 0; i < length; ++i) {
-    if (label[i] < ' ' || label[i] > '~') return;
-  }
+void updateData() {
   // Service Data with the XRP UUID, version, four ID bytes and up to eight
   // printable characters. No scan response is required. Flags are optional
   // for a non-connectable advertisement.
   static UUID uuid(bluetooth_transport::GATT_SERVICE_UUID);
-  beacon[0] = 22 + length;
+  beacon[0] = 22 + labelLength;
   beacon[1] = BLUETOOTH_DATA_TYPE_SERVICE_DATA_128_BIT_UUID;
   reverse_128(uuid.getUuid(), beacon + 2);
   beacon[18] = 1;
-  memcpy(beacon + 23, label, length);
-  if (!advertising) {
+  memcpy(beacon + 23, label, labelLength);
+  BTstack.setAdvData(23 + labelLength, beacon);
+}
+
+void setLabel(const char* value, size_t length) {
+  if (length > sizeof(label)) return;
+  for (size_t i = 0; i < length; ++i) {
+    if (value[i] < ' ' || value[i] > '~') return;
+  }
+  if (length == labelLength && memcmp(label, value, length) == 0) return;
+  labelLength = length;
+  memcpy(label, value, length);
+  if (advertising) updateData();
+}
+
+void poll(bool connected, const char* name) {
+  readCapabilities();
+#ifdef XRP_BUSY_PROBE
+  if (paused) return;
+#endif
+  if (connected && !advertising && supported()) {
     paramsStatus = dataStatus = enableStatus = UNKNOWN;
     BTstack.stopAdvertising();
     bd_addr_t unused{};
-    gap_advertisements_set_params(BUSY_INTERVAL, BUSY_INTERVAL, ADV_NONCONN,
+    // An active scan can also retrieve a renamed board's full name.
+    bool scannable = (states[2] & 0x20) != 0;
+    gap_advertisements_set_params(BUSY_INTERVAL, BUSY_INTERVAL,
+                                  scannable ? ADV_SCAN : ADV_NONCONN,
                                   0, unused, 7, 0);
     // BTstack suppresses all advertising at the peripheral link limit.
     // Raise it only with non-connectable parameters and retain peer checks.
     gap_set_max_number_peripheral_connections(2);
+    if (scannable) {
+      size_t size = strlen(name);
+      if (size > sizeof(scanName) - 2) size = sizeof(scanName) - 2;
+      scanName[0] = size + 1;
+      scanName[1] = BLUETOOTH_DATA_TYPE_COMPLETE_LOCAL_NAME;
+      memcpy(scanName + 2, name, size);
+      BTstack.setScanData(size + 2, scanName);
+    }
     advertising = true;
+    updateData();
+    BTstack.startAdvertising();
   }
-  BTstack.setAdvData(23 + length, beacon);
-  BTstack.startAdvertising();
 }
 
+#ifdef XRP_BUSY_PROBE
 // Probe-only messages use a reserved field mask and never enter the control
 // parser, advance its sequence numbers, or satisfy the motor watchdog.
 bool consume(const char* data, size_t size) {
   if (size < 6 || memcmp(data, "XP\0\x10\0", 5) != 0) return false;
   if (data[5] == 0 && size == 6) {
-    stop();
+    resetSession();
+    paused = true;
   } else if (data[5] == 1) {
-    start(data + 6, size - 6);
+    paused = false;
+    setLabel(data + 6, size - 6);
   } else if (data[5] == 2 && size == 6) {
     uint8_t reply[] = {'X', 'P', 0, 0x20, 0, queryStatus, states[2],
                        static_cast<uint8_t>(advertising), paramsStatus,
@@ -124,4 +169,5 @@ bool consume(const char* data, size_t size) {
   }
   return true;
 }
-}  // namespace busy_probe
+#endif
+}  // namespace busy_advertising

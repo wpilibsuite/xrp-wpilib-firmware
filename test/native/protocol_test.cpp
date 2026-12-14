@@ -38,6 +38,17 @@ int main() {
   clearCommandAck();
   assert(!dsWatchdogActive());
   assert(!process(packet(0)));
+  assert(!process(packet(1, CONTROL_CLIENT_LABEL)));
+  assert(!process(packet(1, CONTROL_CLIENT_LABEL, {1})));
+  assert(!process(packet(1, CONTROL_CLIENT_LABEL, {1, 0})));
+  assert(!process(packet(1, CONTROL_CLIENT_LABEL, {1, 128})));
+  assert(!process(packet(1, CONTROL_CLIENT_LABEL, {0, 'A'})));
+  assert(!process(packet(1, CONTROL_CLIENT_LABEL, {9, '1', '2', '3', '4',
+                                                 '5', '6', '7', '8', '9'})));
+  assert(!process(packet(1, CONTROL_CLIENT_LABEL | CONTROL_DIO, {0, 0})));
+  assert(process(packet(65534, CONTROL_CLIENT_LABEL, {1, 'A'})));
+  assert(!dsWatchdogActive() && !commandAckPending() && !xrp::testRobotEnabled);
+  assert(!process(packet(65535)));
   assert(process(packet(65535, 0, {}, 0)));
   assert(process(packet(0)));
   assert(dsWatchdogActive() && xrp::testRobotEnabled);

@@ -1,8 +1,12 @@
-# XRP in-use advertisement experiment
+# Testing XRP in-use advertisements
 
-This opt-in firmware tests whether the XRP can broadcast a short label while
-exchanging control and status packets with one computer. The two normal builds
-exclude the probe. The simulator does not send labels or display these reports.
+The standard firmware advertises usage while connected. To test it, connect
+with the simulator, keep the Driver Station disabled, and edit **Computer label**.
+Use **Scan** on another computer or the observer in step 3 below. Verify that
+clearing the label shows **In use** and disconnecting restores normal discovery.
+
+The optional probe builds also support test commands to turn advertising on
+and off during a single connection. Only these builds support `busy_probe.py`.
 
 ## Run the experiment
 
@@ -40,9 +44,9 @@ exclude the probe. The simulator does not send labels or display these reports.
    The GATT option uses BlueZ and python3-dbus on the controlling computer.
    The client sends disabled, zero-output controls at 50 Hz. Each round compares
    an advertising-off window with an advertising-on window on the same link.
-   Verify bit 20 is set, all three configuration results are zero in the on
+   Verify bit 20 or 21 is set, all three configuration results are zero in the on
    windows, and the observer sees the requested ID and label only while on.
-   Results tagged `ff` before the first on window mean no command has run yet.
+   The XRP may initially advertise without a label before the first off window.
    Repeat with discovery off for timing measurements.
 
 5. Disconnect and confirm the regular name is discoverable again. To remove
@@ -52,7 +56,8 @@ exclude the probe. The simulator does not send labels or display these reports.
 
 The firmware reads LE Supported States once, after BTstack is ready. Bit 20
 means a peripheral connection and non-connectable, non-scannable advertising
-can coexist. When supported, the test requests a 250 ms advertising interval
+can coexist. Bit 21 also permits scan responses containing the device name.
+When supported, the test requests a one-second advertising interval
 and changes the BTstack peripheral limit only while the non-connectable
 parameters are selected. The normal extra-peer checks stay active.
 
@@ -75,7 +80,7 @@ can produce a single distinct echo. Echo counts alone cannot measure packet
 loss. The script also measures status inter-arrival times and sequence gaps
 within each window.
 
-## XRP Beta hardware results
+## Original XRP Beta results at a 250 ms advertising interval
 
 The RP2040 Beta reported LE state bits 20 and 21, and returned success for
 the advertising parameters, data and enable commands. On Linux the observer
@@ -99,4 +104,11 @@ The 95th percentile of adjusted round-trip time was higher with advertising
 in each comparison. The difference in distinct echoes in the first L2CAP run
 did not repeat in the second. These measurements are specific to one Beta
 and Linux adapter. Production hardware and a separate receiving computer
-still need testing before enabling this by default.
+were outside the scope of this test.
+
+## Standard XRP Beta firmware at a one-second advertising interval
+
+With discovery off, a separate GATT run received 2,843 status packets without
+a sequence gap. Adjusted round-trip time had a median of 20.59 ms and a 95th
+percentile of 31.40 ms. This run used the same Linux adapter and board. It did
+not include a simultaneous advertising-off comparison.

@@ -35,7 +35,11 @@ struct TestBTstack {
     advLength = length;
     advData = data;
   }
-  void setScanData(uint16_t, const uint8_t*) { requireBluetoothLock(); }
+  const uint8_t* scanData = nullptr;
+  void setScanData(uint16_t, const uint8_t* data) {
+    requireBluetoothLock();
+    scanData = data;
+  }
   void startAdvertising() {
     requireBluetoothLock();
     advertising = true;

@@ -173,10 +173,20 @@ bool acceptPacket(char* buffer, int size, uint64_t receivedAtUs) {
         size != PACKET_HEADER_SIZE + 1 + length) {
       return false;
     }
+  } else if (fieldMask == CONTROL_CLIENT_LABEL) {
+    if (size <= PACKET_HEADER_SIZE) return false;
+    auto length = static_cast<uint8_t>(buffer[PACKET_HEADER_SIZE]);
+    if (length > CLIENT_LABEL_MAX_LENGTH ||
+        size != PACKET_HEADER_SIZE + 1 + length) return false;
+    for (unsigned i = 0; i < length; ++i) {
+      unsigned char c = buffer[PACKET_HEADER_SIZE + 1 + i];
+      if (c < ' ' || c > '~') return false;
+    }
   } else if (fieldMask == CONTROL_IDENTIFY) {
     if (size != PACKET_HEADER_SIZE) return false;
   } else {
-    if (hasField(fieldMask, CONTROL_DEVICE_NAME | CONTROL_IDENTIFY) ||
+    if (hasField(fieldMask, CONTROL_DEVICE_NAME | CONTROL_IDENTIFY |
+                                CONTROL_CLIENT_LABEL) ||
         size != expectedControlPacketSize(fieldMask) ||
         !_dsWatchdog.isFresh(receivedAtUs) ||
         (needsDisabledControl && buffer[2] != 0)) {
@@ -198,6 +208,8 @@ void applyAcceptedPacket(char* buffer, uint64_t receivedAtUs) {
     queueCommandAck(seq, CONTROL_DEVICE_NAME, result);
     return;
   }
+  // The main loop applies labels to the receiving Bluetooth session.
+  if (fieldMask == CONTROL_CLIENT_LABEL) return;
   if (fieldMask == CONTROL_IDENTIFY) {
     xrp::identifyRobot();
     queueCommandAck(seq, CONTROL_IDENTIFY, COMMAND_ACK_SUCCESS);

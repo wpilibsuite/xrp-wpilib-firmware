@@ -29,8 +29,8 @@ Upon boot up, the following will happen:
 * The Bluetooth LE transport will start advertising
   * By default, the device name will have the form "WPIXRP-AAAA-BBBB" where "AAAA-BBBB" are hexadecimal digits representing the unique ID of a particular XRP board
   * The device name can be customized with the Bluetooth configuration in `/config.ini`; the firmware always advertises names with the `WPIXRP-` prefix
-  * The primary advertisement includes the complete Bluetooth device name
-  * The scan response includes the WPILib XRP GATT service UUID `7d2ea28a-f7bd-485d-9d6a-2c3f0b214a3f`
+  * When idle, the primary advertisement includes the complete Bluetooth device name
+  * When idle, the scan response includes the WPILib XRP GATT service UUID `7d2ea28a-f7bd-485d-9d6a-2c3f0b214a3f`
   * The optional high-performance packet channel uses LE L2CAP Credit-Based Mode on PSM `0x0081`
 
 For ideal use, the XRP should be placed on a flat surface prior to power up, and if necessary, users can hit the reset button to restart the firmware and IMU calibration process.
@@ -41,6 +41,12 @@ After calibration, leave the Driver Station disabled. Open **XRP Bluetooth**
 in the simulator, click **Scan**, select the advertised XRP, and click
 **Connect**. Use **Identify** to flash the board LED. The **USER** button
 is available to robot code on DIO 0.
+
+Optionally enter up to eight printable ASCII characters in **Computer label**.
+Anyone nearby can read this label. Other computers scanning for XRPs see
+**In use by Table 07** for the label `Table 07`, or **In use** if you leave it
+blank. The simulator saves the label locally. The XRP forgets the label when
+the control session ends. Click **Scan** again to refresh the device list.
 
 Only one computer can connect at a time. Click **Disconnect** before switching
 computers. Each new session needs a disabled control update before the XRP
@@ -116,6 +122,16 @@ The firmware exposes two packet transports:
   * Status property: `NOTIFY`
 * LE L2CAP Credit-Based Mode PSM: `0x0081`
 
+While connected, controllers supporting simultaneous peripheral and
+non-connectable advertising broadcast usage about once per second to limit
+radio traffic. The primary advertisement contains a single 128-bit Service
+Data field (AD type `0x21`). It carries the XRP service UUID in Bluetooth
+byte order, version byte `1`, the last four board ID bytes in display order,
+and zero to eight label bytes. No scan response is needed to see usage.
+Where supported, a scan response also supplies the full Bluetooth name.
+Controllers without simultaneous advertising continue to accept one connection
+and resume advertising when disconnected.
+
 Each GATT write value, GATT notification value, or L2CAP SDU contains exactly one WPILib XRP protocol packet. There is no additional length prefix inside the Bluetooth payload.
 
 Each protocol packet starts with a 5-byte header:
@@ -133,6 +149,7 @@ Control packets sent to the XRP use these field bits:
 | 0-3 | Motor 0-3 | `pwm:i16` |
 | 4-7 | Servo 4-7 | `degrees:u8` |
 | 8 | DIO 0-7 | `presentMask:u8`, `valueMask:u8` |
+| 9 | Computer label | `length:u8`, followed by 0–8 printable ASCII bytes |
 | 14 | Identify | No payload; must be the only field |
 | 15 | Device name | `length:u8`, followed by `length` printable ASCII bytes |
 
@@ -151,6 +168,11 @@ Status packets sent by the XRP use these field bits:
 
 Motor `pwm` values are clamped to `-255` to `255`, which maps directly to the XRP motor PWM magnitude plus direction. Servo `degrees` values are clamped to `0` to `180`, matching the integer degree value applied by the XRP servo library. DIO payload bits are channel-indexed; bit `n` in `presentMask` means DIO channel `n` is included, and bit `n` in `valueMask` is that channel's value. A device name control packet must use only bit 15; its payload may contain either the full `WPIXRP-` name or just the suffix. The firmware validates the name, writes it to `/config.ini`, and reboots so the new Bluetooth advertisement name is applied. The firmware sends command ACK status packets for 500 ms, with result `0` for success or `1` for rejection; rename ACKs temporarily replace sensor status packets, while identify ACKs are appended to normal sensor status. A successful rename disables outputs before saving and keeps them disabled until reboot. XRP status currently reports DIO 0, the user button. Analog values are scaled over `0` to `5 V`, where `0` is `0 V` and `65535` is `5 V`.
 
+A computer label packet uses only bit 9 (`0x0200`) and the shared packet
+sequence. Length zero clears the label. The firmware ignores the control
+byte and sends no ACK. The packet leaves the outputs, watchdog, control
+timing echo, and saved Bluetooth name unchanged.
+
 An identify packet uses only bit 14 and no payload. Its `ctrl` byte is ignored;
 it does not enable outputs, feed the watchdog, change the control timing echo,
 or write to flash. It uses the same sequence ordering as other packets and is
@@ -159,7 +181,7 @@ acknowledged with control field mask `0x4000`. The LED alternates on/off every
 
 Encoder period uses a fixed denominator of `1000000`; `periodNumerator >> 1` is the period in microseconds, and the low bit is the direction bit (`1` for forward, `0` for reverse). A `periodNumerator` of `0xffffffff` indicates no valid period.
 
-The XRP status `ctrl` byte is a copy of the most recent accepted control packet `ctrl` byte. The timing field's `lastControlSeq` echoes the most recent accepted motor/servo/DIO control packet sequence number (excluding rename and identify commands), and `controlRxAge10Us * 10` is the number of microseconds between receiving that control packet and producing the status packet. A `controlRxAge10Us` value of `0xffff` indicates no control packet has been accepted yet or the age exceeded the representable range. Clients can use this echo with their local control-packet send timestamps to estimate application-level round-trip latency.
+The XRP status `ctrl` byte is a copy of the most recent accepted control packet `ctrl` byte. The timing field's `lastControlSeq` echoes the most recent accepted motor/servo/DIO control packet sequence number (excluding label, rename, and identify commands), and `controlRxAge10Us * 10` is the number of microseconds between receiving that control packet and producing the status packet. A `controlRxAge10Us` value of `0xffff` indicates no control packet has been accepted yet or the age exceeded the representable range. Clients can use this echo with their local control-packet send timestamps to estimate application-level round-trip latency.
 
 Control sequences use 16-bit modular ordering, accepting forward distances of 1–32767 and ignoring duplicates or stale packets. The 500 ms driver-station watchdog measures control age from Bluetooth receipt, including time in the receive queue. On expiration, the firmware disables outputs and resets sequence ordering once.
 

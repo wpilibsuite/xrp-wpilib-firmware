@@ -110,6 +110,8 @@ enum class ReceiveResult { EMPTY, SESSION_CHANGED, IGNORED, ACCEPTED };
 // Apply hardware commands after readPacket returns ACCEPTED.
 ReceiveResult readPacket(uint32_t& session, ReceivedPacket& packet,
                          bool (*accept)(char*, int, uint64_t));
+// Keep the label in RAM and ignore updates from a retired control session.
+void setClientLabel(uint32_t session, const char* value, size_t length);
 bool sendPacket(const char* buffer, size_t packetSize);
 
 }  // namespace bluetooth_transport

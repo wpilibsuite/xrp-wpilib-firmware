@@ -405,6 +405,12 @@ void loop() {
       xrp::robotSetEnabled(false);
       xrp::imuSetEnabled(false);
     } else if (result == ReceiveResult::ACCEPTED) {
+      if (networkToUInt16(controlPacket.data, 3) ==
+          wpilib_protocol::CONTROL_CLIENT_LABEL) {
+        const char* payload = controlPacket.data + wpilib_protocol::PACKET_HEADER_SIZE;
+        bluetooth_transport::setClientLabel(session, payload + 1, payload[0]);
+        continue;
+      }
       wpilib_protocol::applyAcceptedPacket(controlPacket.data,
                                            controlPacket.receivedAtUs);
     }

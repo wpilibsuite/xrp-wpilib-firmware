@@ -153,8 +153,8 @@ def run(tx, rx, args):
     )
     if args.board and args.board.lower().replace("-", "") != board:
         raise ValueError("board ID mismatch")
-    if info[0] or not info[1] & 16:
-        raise RuntimeError("The controller did not report bit 20")
+    if info[0] or not info[1] & 0x30:
+        raise RuntimeError("The controller did not report bit 20 or 21")
     try:
         for i in range(args.rounds * 2):
             busy = i % 2 == 1

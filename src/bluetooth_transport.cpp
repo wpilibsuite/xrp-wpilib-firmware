@@ -20,9 +20,7 @@ extern "C" {
 #include "l2cap.h"
 }
 
-#ifdef XRP_BUSY_PROBE
-#include "busy_probe.h"
-#endif
+#include "busy_advertising.h"
 
 namespace bluetooth_transport {
 namespace {
@@ -110,9 +108,7 @@ uint16_t gattNotificationConfiguration() {
 }
 
 void clearRxQueue() {
-#ifdef XRP_BUSY_PROBE
-  busy_probe::stop();
-#endif
+  busy_advertising::resetSession();
   rxWriteIndex = 0;
   rxReadIndex = 0;
   rxOverflow = false;
@@ -685,11 +681,9 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
   switch (packetType) {
     case HCI_EVENT_PACKET:
       switch (hci_event_packet_get_type(packet)) {
-#ifdef XRP_BUSY_PROBE
         case HCI_EVENT_COMMAND_COMPLETE:
-          busy_probe::commandComplete(packet, size);
+          busy_advertising::commandComplete(packet, size);
           break;
-#endif
         case BTSTACK_EVENT_STATE:
           if (btstack_event_state_get_state(packet) == HCI_STATE_WORKING) {
             startAdvertising("HCI working");
@@ -993,12 +987,10 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
 }  // namespace
 
 void begin(const char* deviceName) {
-#ifdef XRP_BUSY_PROBE
   pico_unique_board_id_t boardId;
   pico_get_unique_board_id(&boardId);
-  memcpy(busy_probe::beacon + 19, boardId.id + 4, 4);
-#endif
   BluetoothLock lock;
+  memcpy(busy_advertising::beacon + 19, boardId.id + 4, 4);
   leConnectionHandle = HCI_CON_HANDLE_INVALID;
   clearL2capConnection();
   clearGattConnection();
@@ -1127,9 +1119,8 @@ void localAddress(char* buffer, size_t bufferSize) {
 ReceiveResult readPacket(uint32_t& session, ReceivedPacket& packet,
                          bool (*accept)(char*, int, uint64_t)) {
   BluetoothLock lock;
-#ifdef XRP_BUSY_PROBE
-  busy_probe::poll();
-#endif
+  busy_advertising::poll(leConnectionHandle != HCI_CON_HANDLE_INVALID,
+                         advertisedDeviceName);
   if (session != connectionGeneration) {
     session = connectionGeneration;
     return ReceiveResult::SESSION_CHANGED;
@@ -1142,7 +1133,7 @@ ReceiveResult readPacket(uint32_t& session, ReceivedPacket& packet,
   rxReadIndex = nextQueueIndex(rxReadIndex);
 #ifdef XRP_BUSY_PROBE
   if (slot.transport == activeTransport &&
-      busy_probe::consume(slot.data, slot.size)) {
+      busy_advertising::consume(slot.data, slot.size)) {
     return ReceiveResult::IGNORED;
   }
 #endif
@@ -1155,6 +1146,14 @@ ReceiveResult readPacket(uint32_t& session, ReceivedPacket& packet,
   packet.receivedAtUs = slot.receivedAtUs;
   memcpy(packet.data, slot.data, slot.size);
   return ReceiveResult::ACCEPTED;
+}
+
+void setClientLabel(uint32_t session, const char* value, size_t length) {
+  BluetoothLock lock;
+  if (session == connectionGeneration &&
+      leConnectionHandle != HCI_CON_HANDLE_INVALID) {
+    busy_advertising::setLabel(value, length);
+  }
 }
 
 bool sendPacket(const char* buffer, size_t packetSize) {
