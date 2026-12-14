@@ -11,9 +11,8 @@ radio implementations. AddressSanitizer and UndefinedBehaviorSanitizer errors
 fail the run. CI runs these tests after building both firmware targets.
 
 Coverage includes:
-- button-confirmed bonding, expired requests, reused handles, denial of
-  unapproved GATT and L2CAP traffic, encryption loss and physical bond reset.
-  BTstack's SC responder is also exercised with early and late confirmation;
+- open GATT and L2CAP access, switching computers after disconnect, disabled
+  control on a new session, and USER button reporting on DIO 0;
 - input-voltage ADC setup, pin selection, divider scaling, millivolt encoding,
   and full status packets with voltage, timing, and identify acknowledgements;
 - identify LED timing, restoration of DIO state, repeated requests, and clock
@@ -44,11 +43,9 @@ Coverage includes:
   allocations, wraparound at 0x007f, occupied channels, and Classic/LE interleaving.
 
 Hardware retest (native tests cannot reproduce controller/OS radio timing):
-Enroll a new laptop with USER. Confirm a held button cannot approve the
-request, then release and press again. Reboot the XRP and check automatic
-encrypted reconnect. Verify a second laptop is rejected, then erase the
-bond with USER during reset and enroll the second laptop. Check the old
-laptop loses access and the XRP requires a fresh disabled update.
+Connect from one computer without pairing. Verify USER on DIO 0, disconnect,
+then connect from another computer without pressing USER or resetting the XRP.
+Check that each session needs a fresh disabled update before enabling.
 
 1. On Linux L2CAP, disconnect/reconnect at least 128 times without
    rebooting XRP, crossing the 64-channel LE CID range twice. Include restarting

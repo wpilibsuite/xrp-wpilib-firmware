@@ -16,7 +16,6 @@ void loop();
 void sendData();
 bool shouldSendCommandAck(unsigned long now);
 void updateStatusFile();
-bool handleUnpairRequest();
 uint8_t handleBluetoothDeviceNameRequest(const char*, size_t);
 extern char DEFAULT_BLUETOOTH_NAME_SUFFIX[20];
 extern char CHIP_ID[20];
@@ -30,8 +29,6 @@ extern "C" const unsigned char* GetResource_VERSION(size_t* len) {
 extern "C" {
 #include "ble/att_db_util.h"
 #include "ble/att_server.h"
-#include "ble/le_device_db.h"
-#include "ble/sm.h"
 #include "btstack_event.h"
 #include "gap.h"
 #include "hci.h"
@@ -47,11 +44,6 @@ namespace {
 btstack_packet_handler_t hciHandler;
 btstack_packet_handler_t attHandler;
 btstack_packet_handler_t channelHandler;
-btstack_packet_handler_t securityHandler;
-bool encrypted = false;
-bool bondStored = false;
-bool bondApproved = false;
-unsigned confirmations = 0;
 att_service_handler_t* service;
 btstack_context_callback_registration_t* notifyCallback = nullptr;
 constexpr uint16_t connection = 0x40;
@@ -146,7 +138,6 @@ int write(uint16_t attribute, std::vector<uint8_t> value,
 }
 void disconnect(uint16_t handle = connection) {
   if (handle == connection) {
-    encrypted = false;
     // BTstack releases per-connection callback lists and SDUs on disconnect.
     borrowedSdu = nullptr;
     notifyCallback = nullptr;
@@ -155,18 +146,6 @@ void disconnect(uint16_t handle = connection) {
   emit(hciHandler,
        {HCI_EVENT_DISCONNECTION_COMPLETE, 0, 0, static_cast<uint8_t>(handle),
         static_cast<uint8_t>(handle >> 8), 0x13});
-}
-void securityEvent(uint8_t eventType, uint8_t detail, uint16_t handle = connection) {
-  std::vector<uint8_t> event(13);
-  event[0] = eventType;
-  little_endian_store_16(event.data(), 2, handle);
-  event[11] = detail;
-  emit(securityHandler, event);
-}
-void reconnectBond() {
-  encrypted = true;
-  securityEvent(SM_EVENT_REENCRYPTION_COMPLETE, ERROR_CODE_SUCCESS);
-  assert(bluetooth_transport::connected());
 }
 void receive(std::initializer_list<uint8_t> bytes) {
   std::vector<uint8_t> value(bytes);
@@ -190,73 +169,15 @@ void rename(uint16_t seq, const std::string& name) {
 
 // Fake implementations keep the actual library signatures checked by C++.
 extern "C" {
-void sm_set_io_capabilities(io_capability_t value) {
-  assert(value == IO_CAPABILITY_NO_INPUT_NO_OUTPUT);
-}
-void sm_set_accepted_stk_generation_methods(uint8_t value) {
-  assert(value == SM_STK_GENERATION_METHOD_JUST_WORKS);
-}
-void sm_set_authentication_requirements(uint8_t value) {
-  assert(value == (SM_AUTHREQ_BONDING | SM_AUTHREQ_SECURE_CONNECTION));
-}
-void sm_set_secure_connections_only_mode(bool value) { assert(value); }
-void sm_allow_ltk_reconstruction_without_le_device_db_entry(int value) {
-  assert(value == 0);
-}
-void sm_set_request_security(bool value) { assert(value); }
-void sm_add_event_handler(btstack_packet_callback_registration_t* reg) {
-  securityHandler = reg->callback;
-}
-int le_device_db_count() { return bondStored ? 1 : 0; }
-int le_device_db_max_count() { return 1; }
-void le_device_db_remove(int index) {
-  assert(index == 0);
-  bondStored = bondApproved = false;
-}
-void le_device_db_info(int index, int* type, bd_addr_t address, sm_key_t) {
-  assert(index == 0);
-  *type = bondStored ? BD_ADDR_TYPE_LE_RANDOM : BD_ADDR_TYPE_UNKNOWN;
-  if (address) std::memset(address, 42, 6);
-}
-void gap_delete_bonding(bd_addr_type_t type, bd_addr_t address) {
-  assert(type == BD_ADDR_TYPE_LE_RANDOM && address[0] == 42);
-  le_device_db_remove(0);
-}
-int sm_le_device_index(hci_con_handle_t handle) {
-  return handle == connection && bondStored ? 0 : -1;
-}
-uint8_t gap_encryption_key_size(hci_con_handle_t handle) {
-  return handle == connection && encrypted ? 16 : 0;
-}
-bool gap_secure_connection(hci_con_handle_t handle) {
-  return gap_encryption_key_size(handle) == 16;
-}
-void le_device_db_encryption_get(int index, uint16_t*, uint8_t*, sm_key_t,
-                                 int*, int*, int* approved, int*) {
-  assert(index == 0 && bondStored);
-  *approved = bondApproved;
-}
-void sm_authorization_grant(hci_con_handle_t handle) {
-  requireBluetoothLock();
-  assert(handle == connection);
-  bondApproved = true;
-}
-void sm_bonding_decline(hci_con_handle_t handle) {
-  requireBluetoothLock();
-  assert(handle == connection);
-}
-void sm_just_works_confirm(hci_con_handle_t handle) {
-  requireBluetoothLock();
-  assert(handle == connection && bondApproved);
-  ++confirmations;
-}
 uint16_t att_db_util_add_characteristic_uuid128(const uint8_t*, uint16_t properties,
-                                                uint8_t, uint8_t writePermission,
+                                                uint8_t readPermission,
+                                                uint8_t writePermission,
                                                 uint8_t*, uint16_t) {
   static uint16_t handle = 10;
   requireBluetoothLock();
   assert(properties & ATT_PROPERTY_DYNAMIC);
-  assert(writePermission == ATT_SECURITY_ENCRYPTED);
+  assert(readPermission == ATT_SECURITY_NONE);
+  assert(writePermission == ATT_SECURITY_NONE);
   handle += 3;
   return handle;
 }
@@ -334,7 +255,7 @@ uint8_t att_server_notify(hci_con_handle_t, uint16_t, const uint8_t* data,
 }
 uint8_t l2cap_cbm_register_service(btstack_packet_handler_t handler, uint16_t,
                                    gap_security_level_t security) {
-  assert(security == LEVEL_2);
+  assert(security == LEVEL_0);
   requireBluetoothLock();
   channelHandler = handler;
   return ERROR_CODE_SUCCESS;
@@ -432,7 +353,7 @@ int main() {
   updateStatusFile();
   assert(LittleFS.writeOpens == writes);
 
-  begin("WPIXRP-1234567890123456789", false);
+  begin("WPIXRP-1234567890123456789");
   const auto ad = advertisementDiagnostics();
   assert(ad.advertisingDataLength == 31 && !ad.advertisingDataOverflow);
   assert(ad.scanResponseDataLength == 24 && !ad.scanResponseDataOverflow);
@@ -447,89 +368,28 @@ int main() {
     assert(LittleFS.writeOpens == writes);
   }
   connectGatt();
-  assert(!connected());
+  assert(connected());
   const auto handles = connectionDiagnostics();
   const auto controlHandle = handles.gattControlValueHandle;
   const auto cccHandle = handles.gattStatusCccHandle;
-  assert(write(controlHandle, {0, 1, 1, 0, 0}) == ATT_ERROR_INSUFFICIENT_AUTHORIZATION);
-  assert(write(cccHandle, {1, 0}) == ATT_ERROR_INSUFFICIENT_AUTHORIZATION);
-  incomingL2cap();
-  assert(declines == 1 && accepts == 0);
-  declines = 0;
-  openL2cap();
-  receive({0, 1, 1, 0, 0});
-  assert(connectionDiagnostics().rxQueueUsed == 0 && !sendPacket("status", 6));
-  securityEvent(SM_EVENT_JUST_WORKS_REQUEST, 1);
-  assert(disconnectedHandle == connection && confirmations == 0);
-  disconnect();
 
-  auto button = [](bool pressed, unsigned elapsedMs = 0) {
-    testMicros += elapsedMs * 1000;
-    return pollPairingButton(pressed, false);
-  };
-  auto arm = [&] {
-    auto initialConfirmations = confirmations;
-    button(false);
-    button(false, 50);
-    button(true);
-    assert(button(true, 2000).overrideLed);
-    connectGatt();
-    securityEvent(SM_EVENT_JUST_WORKS_REQUEST, 1);
-    assert(!button(true, 100).userButton && confirmations == initialConfirmations);
-  };
-  arm();
-  button(false);
-  button(false, 20000);
-  button(true);
-  button(true, 50);
-  assert(!connected() && confirmations == 0);
+  // A different computer can take over after disconnect without pressing USER.
   disconnect();
-  arm();
-  disconnect();  // A tap cannot approve a new link with the same HCI handle.
-  connectGatt();
-  button(false);
-  button(false, 50);
-  button(true);
-  button(true, 50);
-  assert(confirmations == 0);
-  disconnect();
-  arm();
-  button(false);
-  button(false, 50);
-  button(true);
-  assert(!button(true, 50).userButton && confirmations == 1);
-  assert(!connected() && !sendPacket("status", 6));
-  encrypted = true;
-  assert(write(cccHandle, {1, 0}) == 0);
-  assert(!sendPacket("status", 6));
-  assert(write(controlHandle, {0, 1, 1, 0, 0}) == ATT_ERROR_INSUFFICIENT_AUTHORIZATION);
-  bondStored = true;
-  securityEvent(SM_EVENT_PAIRING_COMPLETE, ERROR_CODE_SUCCESS);
-  assert(connected() && !button(true, 50).userButton);
-  button(false);
-  button(false, 50);
-  assert(button(true).userButton);
-  assert(write(controlHandle, {0, 1, 1, 0, 0}) == 0);
+  constexpr uint16_t other = connection + 1;
+  connectGatt(other);
+  assert(connected());
+  assert(write(cccHandle, {1, 0}, other) == 0);
+  assert(write(controlHandle, {0, 0, 1, 0, 0}, other) == 0);
   loop();
-  assert(!xrp::testRobotEnabled && !wpilib_protocol::dsWatchdogActive());
-  disconnect();
+  assert(!xrp::testRobotEnabled);
+  assert(write(controlHandle, {0, 1, 0, 0, 0}, other) == 0);
+  assert(write(controlHandle, {0, 2, 1, 0, 0}, other) == 0);
+  loop();
+  assert(xrp::testRobotEnabled);
+  disconnect(other);
+  loop();
+  assert(!xrp::testRobotEnabled);
   connectGatt();
-  encrypted = true;
-  bondApproved = false;
-  securityEvent(SM_EVENT_REENCRYPTION_COMPLETE, ERROR_CODE_SUCCESS);
-  assert(!connected());  // A stored, unapproved key cannot control the XRP.
-  disconnect();
-  connectGatt();
-  bondApproved = true;
-  reconnectBond();
-  assert(write(cccHandle, {1, 0}) == 0);
-  assert(write(controlHandle, {0, 1, 1, 0, 0}) == 0);
-  encrypted = false;
-  emit(hciHandler, {HCI_EVENT_ENCRYPTION_CHANGE, 0, 0, connection, 0, 0});
-  assert(!connected() && connectionDiagnostics().rxQueueUsed == 0);
-  disconnect();
-  connectGatt();
-  reconnectBond();
 
   // Foreign peers and invalid writes cannot alter subscription or receive
   // state.
@@ -740,7 +600,6 @@ int main() {
   assert(connectionSession() == session && connected());
   disconnect();
   connectGatt();
-  reconnectBond();
   assert(connectionSession() != session && connected());
   assert(readRaw() == ReceiveResult::SESSION_CHANGED);
   assert(readRaw() == ReceiveResult::EMPTY);
@@ -779,7 +638,6 @@ int main() {
     disconnect();
     connectLe();
     connectGatt();
-    reconnectBond();
     incomingL2cap();
     openL2cap();
     control(static_cast<uint16_t>(oldSeq - 1), 0);
@@ -793,7 +651,6 @@ int main() {
     disconnect();
     connectGatt();
     connectLe();
-    reconnectBond();
     incomingL2cap();
     openL2cap();
     assert(connectionSession() != oldSession);
@@ -815,7 +672,6 @@ int main() {
   }
 
   connectLe();
-  reconnectBond();
   incomingL2cap();
   openL2cap();
   control(99, 0);
@@ -885,11 +741,13 @@ int main() {
 
   // Test the status encoder path in main.cpp, including signed wrap and the
   // invalid period sentinel before left-encoder direction reversal.
+  xrp::testUserButton = true;
   xrp::testEncoderCount = INT32_MIN;
   testAnalogValue = 2048;
   sendData();
   completeL2cap();
   auto* status = reinterpret_cast<char*>(sentL2cap.back().data());
+  assert(status[37] == 1 && status[38] == 1);  // USER is DIO 0.
   assert(networkToInt32(status, 5) == INT32_MIN);
   assert(networkToUInt32(status, 9) == UINT32_MAX);
   assert((networkToUInt16(status, 3) & wpilib_protocol::STATUS_INPUT_VOLTAGE) != 0);
@@ -899,11 +757,13 @@ int main() {
   assert(LittleFS.writeOpens == writes);
 
   // All sensors fit in one packet, with voltage immediately before timing.
+  xrp::testUserButton = false;
   xrp::testReflectanceInitialized = true;
   xrp::testRangefinderInitialized = true;
   sendData();
   completeL2cap();
   status = reinterpret_cast<char*>(sentL2cap.back().data());
+  assert(status[38] == 0);
   assert(sentL2cap.back().size() == 87);
   assert(networkToUInt16(status, 3) == 0x0fff);
   assert(networkToUInt16(status, 81) == 6652);
@@ -939,53 +799,10 @@ int main() {
   assert(sentL2cap.back().size() == normalStatusSize);
   assert(!wpilib_protocol::commandAckPending());
 
-  // Unpair is bound to the submitting session. Its ACK is the last data the
-  // old link can receive, even if an enable was already queued behind it.
-  disconnect();
-  connectLe();
-  reconnectBond();
-  incomingL2cap();
-  openL2cap();
-  assert(!forgetBond(connectionSession() - 1) && bondStored);
-  wpilib_protocol::setUnpairHandler(handleUnpairRequest);
-  control(0, 0);
-  control(1);
-  receive({0, 2, 0, 0x20, 0});
-  control(3);
-  loop();
-  assert(!bondStored && !connected() && !xrp::testRobotEnabled);
-  assert(!xrp::testImuEnabled && !sendPacket("x", 1));
-  sendData();
-  completeL2cap();
-  const auto& unpairAck = sentL2cap.back();
-  assert(unpairAck.size() == 10);
-  const std::vector<uint8_t> expected = {1, 0x10, 0, 0, 2, 0x20, 0, 0};
-  assert(std::equal(expected.begin(), expected.end(), unpairAck.begin() + 2));
-  assert(write(controlHandle, {0, 4, 1, 0, 0}) == ATT_ERROR_INSUFFICIENT_AUTHORIZATION);
-  assert(!sendPacket("x", 1, connectionSession() - 1));
-  testMicros += 500000;
-  loop();
-  disconnect();
-  connectLe();
-  encrypted = true;
-  securityEvent(SM_EVENT_REENCRYPTION_COMPLETE, ERROR_CODE_SUCCESS);
-  assert(!connected());
-  disconnect();
-  arm();
-  button(false);
-  button(false, 50);
-  button(true);
-  button(true, 50);
-  assert(confirmations == 2);
-  encrypted = bondStored = true;
-  securityEvent(SM_EVENT_PAIRING_COMPLETE, ERROR_CODE_SUCCESS);
-  assert(connected());
-
   // Each new ACK gets the full repeat interval, including a new command near
   // expiry of a previous NACK. Failed saves must leave outputs disabled.
   disconnect();
   connectLe();
-  reconnectBond();
   incomingL2cap();
   openL2cap();
   std::strcpy(DEFAULT_BLUETOOTH_NAME_SUFFIX, "AAAA-BBBB");
@@ -1032,13 +849,5 @@ int main() {
   assert(rp2040.restarts == 1 && !xrp::testRobotEnabled);
   assert(!shouldSendCommandAck(millis()));
   disconnect();
-  begin("WPIXRP-test", true);
-  assert(button(true, 4999).overrideLed && bondStored);
-  button(true, 1);
-  assert(!bondStored && !connected());
-  connectGatt();
-  encrypted = true;
-  securityEvent(SM_EVENT_REENCRYPTION_COMPLETE, ERROR_CODE_SUCCESS);
-  assert(!connected());
   std::puts("transport and firmware loop tests passed");
 }

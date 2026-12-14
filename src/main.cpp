@@ -5,7 +5,6 @@
 #include <SingleFileDrive.h>
 #include <Wire.h>
 
-#include <optional>
 #include <string>
 #include <string.h>
 
@@ -36,7 +35,6 @@ char CHIP_ID[20];
 char DEFAULT_BLUETOOTH_NAME_SUFFIX[20];
 
 bluetooth_transport::ReceivedPacket controlPacket;
-bool reportedUserButton = false;
 
 // Serial diagnostics
 unsigned long _lastMessageStatusPrint = 0;
@@ -50,13 +48,6 @@ unsigned long _commandAckUntilMs = 0;
 uint32_t _lastCommandAckVersion = 0;
 
 uint16_t seq = 0;
-uint32_t controlSession = 0;
-
-bool handleUnpairRequest() {
-  xrp::robotSetEnabled(false);
-  xrp::imuSetEnabled(false);
-  return bluetooth_transport::forgetBond(controlSession);
-}
 
 // Called only during setup, before Bluetooth and the USB status drive start.
 // Write only when identification changes to limit flash wear.
@@ -147,9 +138,8 @@ bool shouldSendCommandAck(unsigned long now) {
   return true;
 }
 
-void sendStatusPacket(char* buffer, int size,
-                      std::optional<uint32_t> unpairSession = std::nullopt) {
-  if (bluetooth_transport::sendPacket(buffer, size, unpairSession)) {
+void sendStatusPacket(char* buffer, int size) {
+  if (bluetooth_transport::sendPacket(buffer, size)) {
     seq++;
   }
 }
@@ -166,15 +156,13 @@ void sendData() {
   buffer[2] = wpilib_protocol::lastControlByteReceived();
   ptr = wpilib_protocol::PACKET_HEADER_SIZE;
 
-  uint16_t command = wpilib_protocol::commandAckFieldMask();
-  bool unpairAck = command == wpilib_protocol::CONTROL_UNPAIR;
-  if (sendCommandAck && (unpairAck || command == wpilib_protocol::CONTROL_DEVICE_NAME)) {
+  if (sendCommandAck &&
+      wpilib_protocol::commandAckFieldMask() == wpilib_protocol::CONTROL_DEVICE_NAME) {
     fieldMask |= wpilib_protocol::STATUS_COMMAND_ACK;
     ptr += wpilib_protocol::writeCommandAckData(buffer, ptr);
     uint16ToNetwork(fieldMask, buffer, 3);
     size = ptr;
-    sendStatusPacket(buffer, size,
-                     unpairAck ? std::optional{controlSession} : std::nullopt);
+    sendStatusPacket(buffer, size);
     return;
   }
 
@@ -197,8 +185,8 @@ void sendData() {
 
   // DIO (currently just the button)
   fieldMask |= wpilib_protocol::STATUS_DIO;
-  ptr += wpilib_protocol::writeDIOData(0x01, reportedUserButton ? 0x01 : 0x00,
-                                 buffer, ptr);
+  ptr += wpilib_protocol::writeDIOData(
+      0x01, xrp::isUserButtonPressed() ? 0x01 : 0x00, buffer, ptr);
 
   // Gyro and accel data
   float gyroRates[3] = {
@@ -351,12 +339,10 @@ void setup() {
   strncpy(BLUETOOTH_DEVICE_NAME, bluetoothDeviceName.c_str(),
           sizeof(BLUETOOTH_DEVICE_NAME) - 1);
   BLUETOOTH_DEVICE_NAME[sizeof(BLUETOOTH_DEVICE_NAME) - 1] = '\0';
-  wpilib_protocol::setUnpairHandler(handleUnpairRequest);
   wpilib_protocol::setDeviceNameHandler(handleBluetoothDeviceNameRequest);
 
   // MUST BE BEFORE imuCalibrate (has digitalWrites) and Bluetooth startup
   xrp::robotInit();
-  bool buttonAtBoot = xrp::isUserButtonPressed();
 
   // Initialize IMU
   debug_log::println("[IMU] Initializing IMU");
@@ -369,8 +355,7 @@ void setup() {
   updateStatusFile();
 
   // Setup Bluetooth transport
-  bluetooth_transport::begin(BLUETOOTH_DEVICE_NAME,
-                             buttonAtBoot && xrp::isUserButtonPressed());
+  bluetooth_transport::begin(BLUETOOTH_DEVICE_NAME);
   debug_log::println("[BT] Bluetooth transport ready");
 
   // NOTE: For now, we'll force init the reflectance sensor
@@ -405,15 +390,12 @@ void loop() {
   unsigned long loopStartTime = micros();
 
   checkControlTimeout();
-  auto input = bluetooth_transport::pollPairingButton(xrp::isUserButtonPressed(),
-                                                       xrp::robotEnabled());
-  reportedUserButton = input.userButton;
-  xrp::setPairingLed(input.overrideLed, input.ledOn);
+  static uint32_t session = 0;
   // Bound work so sustained control traffic cannot starve outputs or reboot.
   constexpr unsigned MAX_CONTROL_PACKETS_PER_LOOP = 16;
   for (unsigned i = 0; i < MAX_CONTROL_PACKETS_PER_LOOP; ++i) {
     using bluetooth_transport::ReceiveResult;
-    auto result = bluetooth_transport::readPacket(controlSession, controlPacket,
+    auto result = bluetooth_transport::readPacket(session, controlPacket,
                                                   acceptControlPacket);
     if (result == ReceiveResult::EMPTY) break;
     if (result == ReceiveResult::SESSION_CHANGED) {

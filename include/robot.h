@@ -24,7 +24,6 @@ void setPwmValue(int wpilibChannel, double value);
 
 // DIO Related
 bool isUserButtonPressed();
-void setPairingLed(bool active, bool on);
 void setDigitalOutput(int channel, bool value);
 // Flash the onboard LED for five seconds without changing control state.
 void identifyRobot();

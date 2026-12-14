@@ -59,6 +59,7 @@ int main() {
   // Malformed packets have no partial effects and do not consume sequence IDs.
   assert(!process(packet(2, CONTROL_MOTOR_0, {0})));
   assert(!process(packet(2, 1u << 12)));
+  assert(!process(packet(2, 1u << 13)));
   assert(!process(packet(2, CONTROL_DEVICE_NAME | CONTROL_MOTOR_0)));
   assert(!acceptPacket(nullptr, 5, testMicros));
   assert(process(packet(
@@ -120,9 +121,6 @@ int main() {
   clearCommandAck();
   xrp::robotSetEnabled(false);
   auto identifyCalls = xrp::testIdentifyCalls;
-  assert(!process(packet(100, CONTROL_UNPAIR, {0})));
-  assert(!process(packet(100, CONTROL_UNPAIR | CONTROL_IDENTIFY)));
-  assert(!process(packet(100, CONTROL_UNPAIR | CONTROL_MOTOR_0, {0, 127})));
   assert(!process(packet(100, CONTROL_IDENTIFY, {0})));
   assert(!process(packet(100, CONTROL_IDENTIFY | CONTROL_MOTOR_0, {0, 127})));
   assert(!process(packet(100, CONTROL_IDENTIFY | CONTROL_DEVICE_NAME, {1, 'A'})));

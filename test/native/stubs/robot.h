@@ -23,7 +23,6 @@ inline int readEncoderRaw(int) { return testEncoderCount; }
 inline unsigned readEncoderPeriod(int) { return testEncoderPeriod; }
 inline bool testUserButton = false;
 inline bool isUserButtonPressed() { return testUserButton; }
-inline void setPairingLed(bool, bool) {}
 inline bool testReflectanceInitialized = false;
 inline bool testRangefinderInitialized = false;
 inline bool reflectanceInitialized() { return testReflectanceInitialized; }

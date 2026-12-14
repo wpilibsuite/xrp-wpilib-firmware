@@ -3,8 +3,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <optional>
-
 namespace bluetooth_transport {
 
 struct AdvertisementDiagnostics {
@@ -92,15 +90,7 @@ constexpr unsigned PREFERRED_CONNECTION_INTERVAL_MIN = 6;   // 7.5 ms
 constexpr unsigned PREFERRED_CONNECTION_INTERVAL_MAX = 12;  // 15 ms
 constexpr unsigned PREFERRED_SLAVE_LATENCY = 0;
 
-void begin(const char* deviceName, bool userButtonHeldAtBoot);
-struct PairingInput {
-  // Button value visible to the robot program after consuming enrollment gestures.
-  bool userButton;
-  bool overrideLed;
-  bool ledOn;
-};
-// Process the physical USER input on the main loop and select the pairing LED.
-PairingInput pollPairingButton(bool pressed, bool robotEnabled);
+void begin(const char* deviceName);
 AdvertisementDiagnostics advertisementDiagnostics();
 ConnectionDiagnostics connectionDiagnostics();
 bool connected();
@@ -120,10 +110,6 @@ enum class ReceiveResult { EMPTY, SESSION_CHANGED, IGNORED, ACCEPTED };
 // Apply hardware commands after readPacket returns ACCEPTED.
 ReceiveResult readPacket(uint32_t& session, ReceivedPacket& packet,
                          bool (*accept)(char*, int, uint64_t));
-// Revoke the peer that submitted the command, keeping its encrypted reply
-// route open briefly for the final acknowledgement.
-bool forgetBond(uint32_t session);
-bool sendPacket(const char* buffer, size_t packetSize,
-                std::optional<uint32_t> unpairSession = std::nullopt);
+bool sendPacket(const char* buffer, size_t packetSize);
 
 }  // namespace bluetooth_transport

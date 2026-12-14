@@ -11,8 +11,6 @@
 extern "C" {
 #include "ble/att_db_util.h"
 #include "ble/att_server.h"
-#include "ble/le_device_db.h"
-#include "ble/sm.h"
 #include "bluetooth.h"
 #include "bluetooth_data_types.h"
 #include "btstack_event.h"
@@ -53,34 +51,6 @@ uint8_t rxMaxQueueUsed = 0;
 
 uint8_t l2capReceiveBuffer[MAX_PACKET_SIZE];
 hci_con_handle_t leConnectionHandle = HCI_CON_HANDLE_INVALID;
-enum class PairingState {
-  IDLE, WINDOW, PENDING, CONFIRMING, TRUSTED, UNPAIRING, CLOSING
-};
-PairingState pairingState = PairingState::IDLE;
-constexpr uint32_t ENROLL_HOLD_MS = 2000;
-constexpr uint32_t FORGET_HOLD_MS = 5000;
-constexpr uint32_t UNPAIR_ACK_MS = 500;
-constexpr uint32_t PAIRING_TIMEOUT_MS = 20000;
-constexpr uint32_t DEBOUNCE_MS = 40;
-uint32_t pairingStartedMs;
-uint32_t linkStartedMs;
-uint32_t buttonChangedMs;
-bool previousButton;
-bool consumeButton;
-bool releasedAfterPrompt;
-bool forgetAtBoot;
-
-bool authorized(hci_con_handle_t handle) {
-  return handle == leConnectionHandle && pairingState == PairingState::TRUSTED &&
-         gap_encryption_key_size(handle) == 16;
-}
-
-bool canSendReply(hci_con_handle_t handle) {
-  return authorized(handle) ||
-         (pairingState == PairingState::UNPAIRING && handle == leConnectionHandle &&
-          gap_encryption_key_size(handle) == 16);
-}
-
 uint16_t l2capChannelId = 0;
 uint16_t pendingL2capChannelId = 0;
 uint32_t connectionGeneration = 0;
@@ -107,7 +77,6 @@ Transport txTransport = Transport::TRANSPORT_NONE;
 Transport activeTransport = Transport::TRANSPORT_NONE;
 
 btstack_packet_callback_registration_t hciEventRegistration;
-btstack_packet_callback_registration_t smEventRegistration;
 btstack_packet_callback_registration_t l2capEventRegistration;
 att_service_handler_t gattServiceHandler{};
 btstack_context_callback_registration_t gattNotifyRegistration;
@@ -352,7 +321,7 @@ void sendPendingL2capPacket() {
     return;
   }
 
-  if (l2capChannelId == 0 || !canSendReply(l2capConnectionHandle)) {
+  if (l2capChannelId == 0) {
     return;
   }
 
@@ -386,7 +355,7 @@ void sendPendingGattNotification() {
   }
 
   hci_con_handle_t handle = effectiveGattHandle();
-  if (!canSendReply(handle) || !gattNotificationsEnabled ||
+  if (handle == HCI_CON_HANDLE_INVALID || !gattNotificationsEnabled ||
       txSize > currentGattPayloadMtu()) {
     ++connectionInfo.gattNotificationDrops;
     finishPendingTx();
@@ -579,83 +548,6 @@ void disconnectLeConnection(const char* reason) {
   disconnectHandle(leConnectionHandle, reason);
 }
 
-void rejectSecurity(const char* reason, bool declinePairing = false) {
-  pairingState = PairingState::CLOSING;
-  ++connectionGeneration;
-  clearRxQueue();
-  finishPendingTx();
-  if (declinePairing) sm_bonding_decline(leConnectionHandle);
-  disconnectLeConnection(reason);
-}
-
-bool hasApprovedBond(hci_con_handle_t handle) {
-  int index = sm_le_device_index(handle);
-  if (index < 0 || !gap_secure_connection(handle) ||
-      gap_encryption_key_size(handle) != 16) {
-    return false;
-  }
-  // BTstack stores the authorization granted by the button with the SC LTK.
-  // Read it only after pairing or proof of possession on re-encryption.
-  int approved = 0;
-  le_device_db_encryption_get(index, nullptr, nullptr, nullptr, nullptr,
-                              nullptr, &approved, nullptr);
-  return approved != 0;
-}
-
-void handleSecurityEvent(uint8_t type, uint16_t, uint8_t* packet, uint16_t) {
-  if (type != HCI_EVENT_PACKET) return;
-  switch (hci_event_packet_get_type(packet)) {
-    case SM_EVENT_JUST_WORKS_REQUEST: {
-      auto handle = sm_event_just_works_request_get_handle(packet);
-      if (handle != leConnectionHandle) {
-        disconnectHandle(handle, "extra pairing request");
-        return;
-      }
-      if (pairingState != PairingState::WINDOW || forgetAtBoot ||
-          millis() - pairingStartedMs >= PAIRING_TIMEOUT_MS ||
-          le_device_db_count() != 0 ||
-          !sm_event_just_works_request_get_secure_connection(packet)) {
-        rejectSecurity("enrollment closed", true);
-        return;
-      }
-      pairingState = PairingState::PENDING;
-      pairingStartedMs = millis();
-      releasedAfterPrompt = false;
-      debug_log::println("[BT] Press USER to approve this laptop");
-      break;
-    }
-    case SM_EVENT_PAIRING_COMPLETE:
-      if (sm_event_pairing_complete_get_handle(packet) != leConnectionHandle ||
-          pairingState == PairingState::TRUSTED ||
-          pairingState == PairingState::CLOSING) {
-        return;
-      }
-      if (pairingState != PairingState::CONFIRMING ||
-          sm_event_pairing_complete_get_status(packet) != ERROR_CODE_SUCCESS ||
-          !hasApprovedBond(leConnectionHandle)) {
-        rejectSecurity("pairing failed");
-        return;
-      }
-      pairingState = PairingState::TRUSTED;
-      debug_log::println("[BT] Laptop enrolled");
-      break;
-    case SM_EVENT_REENCRYPTION_COMPLETE:
-      if (sm_event_reencryption_complete_get_handle(packet) != leConnectionHandle ||
-          pairingState == PairingState::CLOSING) {
-        return;
-      }
-      if (forgetAtBoot || pairingState != PairingState::IDLE ||
-          sm_event_reencryption_complete_get_status(packet) != ERROR_CODE_SUCCESS ||
-          !hasApprovedBond(leConnectionHandle)) {
-        rejectSecurity("unrecognized bond");
-        return;
-      }
-      pairingState = PairingState::TRUSTED;
-      debug_log::println("[BT] Bonded laptop reconnected");
-      break;
-  }
-}
-
 bool isForeignLeHandle(hci_con_handle_t handle) {
   return leConnectionHandle != HCI_CON_HANDLE_INVALID &&
          handle != leConnectionHandle;
@@ -687,7 +579,6 @@ void handleLeConnected(hci_con_handle_t handle, uint16_t interval,
   }
 
   leConnectionHandle = handle;
-  linkStartedMs = millis();
   ++connectionGeneration;
   recordConnectionParameters(interval, latency, supervisionTimeout);
   clearL2capConnection();
@@ -714,14 +605,6 @@ int handleGattWrite(hci_con_handle_t handle, uint16_t attributeHandle,
                     uint16_t bufferSize) {
   if (handle == HCI_CON_HANDLE_INVALID || handle != effectiveGattHandle()) {
     return ATT_ERROR_WRITE_NOT_PERMITTED;
-  }
-  // ATT can resume a queued CCCD write at SM_EVENT_IDENTITY_CREATED, while SM
-  // is still storing the approved bond. A subscription alone cannot send data.
-  bool enrollingSubscription = attributeHandle == gattStatusCccHandle &&
-      pairingState == PairingState::CONFIRMING && gap_secure_connection(handle) &&
-      gap_encryption_key_size(handle) == 16;
-  if (!authorized(handle) && !enrollingSubscription) {
-    return ATT_ERROR_INSUFFICIENT_AUTHORIZATION;
   }
   // Each control write is a complete packet. Prepared/offset writes would
   // otherwise apply fragments before a transaction was committed.
@@ -775,11 +658,11 @@ void addGattService() {
   BTstack.addGATTService(&serviceUuid);
   gattControlValueHandle = att_db_util_add_characteristic_uuid128(
       controlUuid.getUuid(), ATT_PROPERTY_WRITE_WITHOUT_RESPONSE | ATT_PROPERTY_DYNAMIC,
-      ATT_SECURITY_NONE, ATT_SECURITY_ENCRYPTED, nullptr, 0);
+      ATT_SECURITY_NONE, ATT_SECURITY_NONE, nullptr, 0);
   // BTstack copies the characteristic's write permission to its CCCD.
   gattStatusValueHandle = att_db_util_add_characteristic_uuid128(
       statusUuid.getUuid(), ATT_PROPERTY_NOTIFY | ATT_PROPERTY_DYNAMIC,
-      ATT_SECURITY_NONE, ATT_SECURITY_ENCRYPTED, nullptr, 0);
+      ATT_SECURITY_NONE, ATT_SECURITY_NONE, nullptr, 0);
   gattStatusCccHandle = gattStatusValueHandle + 1;
 
   // The Arduino wrapper discards connection handles, offsets, transaction
@@ -811,7 +694,6 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
             connectionInfo.lastDisconnectReason = reason;
             ++connectionGeneration;
             leConnectionHandle = HCI_CON_HANDLE_INVALID;
-            pairingState = PairingState::IDLE;
             recordConnectionParameters(0, 0, 0);
             clearL2capConnection();
             clearGattConnection();
@@ -827,16 +709,6 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
           restartAdvertisingIfIdle("disconnect");
           break;
         }
-
-        case HCI_EVENT_ENCRYPTION_CHANGE:
-        case HCI_EVENT_ENCRYPTION_CHANGE_V2:
-          if (hci_event_encryption_change_get_connection_handle(packet) ==
-                  leConnectionHandle && pairingState == PairingState::TRUSTED &&
-              (!hci_event_encryption_change_get_encryption_enabled(packet) ||
-               hci_event_encryption_change_get_status(packet) != ERROR_CODE_SUCCESS)) {
-            rejectSecurity("link encryption lost");
-          }
-          break;
 
         case HCI_EVENT_LE_META:
           switch (hci_event_le_meta_get_subevent_code(packet)) {
@@ -980,11 +852,6 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
             break;
           }
 
-          if (!authorized(handle)) {
-            l2cap_cbm_decline_connection(
-                localCid, L2CAP_CBM_CONNECTION_RESULT_INSUFFICIENT_AUTHORIZATION);
-            break;
-          }
           if (l2capChannelId != 0 || pendingL2capChannelId != 0) {
             ++connectionInfo.rejectedL2capConnections;
             debug_log::log(
@@ -1050,9 +917,8 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
             break;
           }
 
-          if (!authorized(handle)) {
-            l2cap_disconnect(localCid);
-            break;
+          if (leConnectionHandle == HCI_CON_HANDLE_INVALID) {
+            handleLeConnected(handle, 0, 0, 0, "L2CAP opened");
           }
           l2capConnectionHandle = handle;
           l2capChannelId = localCid;
@@ -1102,7 +968,7 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
       break;
 
     case L2CAP_DATA_PACKET:
-      if (channel == l2capChannelId && authorized(l2capConnectionHandle)) {
+      if (channel == l2capChannelId) {
         queueIncomingPacket(packet, size, Transport::TRANSPORT_L2CAP);
       }
       break;
@@ -1114,7 +980,7 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
 
 }  // namespace
 
-void begin(const char* deviceName, bool userButtonHeldAtBoot) {
+void begin(const char* deviceName) {
   BluetoothLock lock;
   leConnectionHandle = HCI_CON_HANDLE_INVALID;
   clearL2capConnection();
@@ -1128,19 +994,6 @@ void begin(const char* deviceName, bool userButtonHeldAtBoot) {
   addGapService(deviceName);
   addGattService();
   BTstack.setup(deviceName);
-  forgetAtBoot = userButtonHeldAtBoot;
-  previousButton = userButtonHeldAtBoot;
-  consumeButton = userButtonHeldAtBoot;
-  buttonChangedMs = millis();
-  pairingState = PairingState::IDLE;
-  sm_set_io_capabilities(IO_CAPABILITY_NO_INPUT_NO_OUTPUT);
-  sm_set_accepted_stk_generation_methods(SM_STK_GENERATION_METHOD_JUST_WORKS);
-  sm_set_authentication_requirements(SM_AUTHREQ_BONDING | SM_AUTHREQ_SECURE_CONNECTION);
-  sm_set_secure_connections_only_mode(true);
-  sm_allow_ltk_reconstruction_without_le_device_db_entry(false);
-  sm_set_request_security(true);
-  smEventRegistration.callback = &handleSecurityEvent;
-  sm_add_event_handler(&smEventRegistration);
   att_server_register_service_handler(&gattServiceHandler);
 
   hciEventRegistration.callback = &packetHandler;
@@ -1151,7 +1004,7 @@ void begin(const char* deviceName, bool userButtonHeldAtBoot) {
   l2capEventRegistration.callback = &packetHandler;
   l2cap_add_event_handler(&l2capEventRegistration);
 
-  uint8_t result = l2cap_cbm_register_service(&packetHandler, LE_PSM, LEVEL_2);
+  uint8_t result = l2cap_cbm_register_service(&packetHandler, LE_PSM, LEVEL_0);
   if (result != ERROR_CODE_SUCCESS) {
     debug_log::log("[BT] Failed to register L2CAP CBM service: 0x%02x\n",
                   result);
@@ -1161,70 +1014,6 @@ void begin(const char* deviceName, bool userButtonHeldAtBoot) {
 
   debug_log::log("[BT] Advertising %s, GATT %s, L2CAP LE PSM 0x%04x\n",
                 deviceName, GATT_SERVICE_UUID, LE_PSM);
-}
-
-PairingInput pollPairingButton(bool pressed, bool robotEnabled) {
-  BluetoothLock lock;
-  uint32_t now = millis();
-  if (pressed != previousButton) {
-    previousButton = pressed;
-    buttonChangedMs = now;
-  }
-  uint32_t heldMs = now - buttonChangedMs;
-  if (!pressed && heldMs >= DEBOUNCE_MS) consumeButton = false;
-  bool ready = hci_get_state() == HCI_STATE_WORKING;
-  if (forgetAtBoot) {
-    if (!pressed) {
-      forgetAtBoot = false;
-    } else if (ready && heldMs >= FORGET_HOLD_MS) {
-      forgetAtBoot = false;
-      if (leConnectionHandle != HCI_CON_HANDLE_INVALID) {
-        rejectSecurity("forget bond");
-      }
-      for (int i = 0; i < le_device_db_max_count(); ++i) le_device_db_remove(i);
-      debug_log::println("[BT] Bond erased; release USER to enroll again");
-    }
-  } else if (pairingState == PairingState::UNPAIRING) {
-    if (now - pairingStartedMs >= UNPAIR_ACK_MS) rejectSecurity("bond forgotten");
-  } else if (pairingState == PairingState::PENDING) {
-    if (robotEnabled || now - pairingStartedMs >= PAIRING_TIMEOUT_MS) {
-      rejectSecurity("approval timed out", true);
-    } else if (!pressed && heldMs >= DEBOUNCE_MS &&
-               now - pairingStartedMs >= DEBOUNCE_MS) {
-      releasedAfterPrompt = true;
-    } else if (pressed && releasedAfterPrompt && heldMs >= DEBOUNCE_MS) {
-      consumeButton = true;
-      pairingState = PairingState::CONFIRMING;
-      pairingStartedMs = now;
-      sm_authorization_grant(leConnectionHandle);
-      sm_just_works_confirm(leConnectionHandle);
-    }
-  } else if (pairingState == PairingState::WINDOW ||
-             pairingState == PairingState::CONFIRMING) {
-    if (now - pairingStartedMs >= PAIRING_TIMEOUT_MS) {
-      if (leConnectionHandle != HCI_CON_HANDLE_INVALID) {
-        rejectSecurity("enrollment timed out");
-      } else {
-        pairingState = PairingState::IDLE;
-      }
-    }
-  } else if (pairingState == PairingState::IDLE) {
-    if (leConnectionHandle != HCI_CON_HANDLE_INVALID) {
-      if (now - linkStartedMs >= PAIRING_TIMEOUT_MS) rejectSecurity("bond required");
-    } else if (ready && !robotEnabled && pressed && !consumeButton &&
-               heldMs >= ENROLL_HOLD_MS && le_device_db_count() == 0) {
-      pairingState = PairingState::WINDOW;
-      pairingStartedMs = now;
-      consumeButton = true;
-      debug_log::println("[BT] Enrollment open");
-    }
-  }
-  bool waiting = pairingState == PairingState::PENDING ||
-                 pairingState == PairingState::CONFIRMING;
-  bool open = pairingState == PairingState::WINDOW;
-  return {pressed && !consumeButton && !waiting && !open,
-          forgetAtBoot || waiting || open,
-          (now / (waiting ? 100u : 500u)) % 2 == 0};
 }
 
 AdvertisementDiagnostics advertisementDiagnostics() {
@@ -1270,7 +1059,7 @@ ConnectionDiagnostics connectionDiagnostics() {
 
 bool connected() {
   BluetoothLock lock;
-  return authorized(leConnectionHandle);
+  return leConnectionHandle != HCI_CON_HANDLE_INVALID;
 }
 
 uint32_t connectionSession() {
@@ -1325,7 +1114,7 @@ ReceiveResult readPacket(uint32_t& session, ReceivedPacket& packet,
     session = connectionGeneration;
     return ReceiveResult::SESSION_CHANGED;
   }
-  if (!authorized(leConnectionHandle) || rxReadIndex == rxWriteIndex) {
+  if (rxReadIndex == rxWriteIndex) {
     return ReceiveResult::EMPTY;
   }
 
@@ -1342,38 +1131,8 @@ ReceiveResult readPacket(uint32_t& session, ReceivedPacket& packet,
   return ReceiveResult::ACCEPTED;
 }
 
-bool forgetBond(uint32_t session) {
+bool sendPacket(const char* buffer, size_t packetSize) {
   BluetoothLock lock;
-  if (session != connectionGeneration || !authorized(leConnectionHandle)) {
-    return false;
-  }
-  int index = sm_le_device_index(leConnectionHandle);
-  if (index < 0) return false;
-  int type;
-  bd_addr_t address;
-  le_device_db_info(index, &type, address, nullptr);
-  if (type == BD_ADDR_TYPE_UNKNOWN) return false;
-  gap_delete_bonding(static_cast<bd_addr_type_t>(type), address);
-  le_device_db_info(index, &type, nullptr, nullptr);
-  if (type != BD_ADDR_TYPE_UNKNOWN) return false;
-
-  clearRxQueue();
-  finishPendingTx();
-  pairingState = PairingState::UNPAIRING;
-  pairingStartedMs = millis();
-  return true;
-}
-
-bool sendPacket(const char* buffer, size_t packetSize,
-                std::optional<uint32_t> unpairSession) {
-  BluetoothLock lock;
-  if (unpairSession) {
-    if (*unpairSession != connectionGeneration || !canSendReply(leConnectionHandle)) {
-      return false;
-    }
-  } else if (!authorized(leConnectionHandle)) {
-    return false;
-  }
   ++connectionInfo.statusSendAttempts;
   connectionInfo.lastStatusPacketSize = packetSize;
 

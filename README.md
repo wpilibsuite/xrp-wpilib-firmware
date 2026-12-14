@@ -35,45 +35,20 @@ Upon boot up, the following will happen:
 
 For ideal use, the XRP should be placed on a flat surface prior to power up, and if necessary, users can hit the reset button to restart the firmware and IMU calibration process.
 
-### Enroll a laptop
+### Connect a computer
 
-The XRP remembers one laptop across resets. After IMU calibration, leave the
-Driver Station disabled and open the simulator's **XRP Bluetooth** window.
+After calibration, leave the Driver Station disabled. Open **XRP Bluetooth**
+in the simulator, click **Scan**, select the advertised XRP, and click
+**Connect**. Use **Identify** to flash the board LED. The **USER** button
+is available to robot code on DIO 0.
 
-Use this window to discover and pair with the XRP. Do not rely on the XRP
-appearing in your operating system's Bluetooth device list: visibility there
-varies by OS and discovery settings. Its absence from that list does not mean
-the XRP is unavailable to the simulator.
+Only one computer can connect at a time. Click **Disconnect** before switching
+computers. Each new session needs a disabled control update before the XRP
+will accept an enable command. Windows and macOS use GATT. Linux tries L2CAP
+first and falls back to GATT.
 
-1. Select the advertised XRP. Hold its **USER** button for two seconds and
-   release it when the onboard LED blinks slowly.
-2. Click **Pair & Connect** (or **Connect or Pair** if the computer cannot
-   report the bond state). When the XRP LED blinks rapidly, press and release
-   **USER** again to approve the pending laptop. Each prompt lasts 20 seconds.
-3. Once connected, enable the robot from the Driver Station. Each new control
-   session requires a disabled update before its first enable. The approval
-   press is consumed by the firmware.
-
-For a paired XRP, click **Connect**. Reconnection uses the stored Bluetooth bond. Windows and macOS use
-GATT. Linux prefers LE L2CAP on PSM `0x0081` and falls back to GATT. Both
-transports require encryption before exchanging robot data.
-
-To change laptops while connected, click **Unpair** in the XRP Bluetooth
-window and confirm the XRP shown. The robot disables its outputs, forgets
-the laptop, and disconnects. On Linux and Windows the simulator then removes
-the computer's bond. On macOS, finish by choosing **Forget This Device** for
-the XRP in **System Settings > Bluetooth**. A new laptop can now enroll using
-the USER button.
-
-If the original laptop is unavailable, hold **USER** while resetting the XRP. Keep holding it for
-five seconds after calibration, until the slow blink stops, then release it.
-The old laptop's key is now erased. If a laptop remembers the previous bond,
-use **Forget on this computer** after scanning on Linux or Windows, or remove
-the XRP in Bluetooth settings before enrolling it again.
-
-The button approves the pending Bluetooth connection. LE Secure Connections
-uses Just Works pairing, so the board cannot display or verify the laptop's
-identity during first enrollment. Approve only a connection you just started.
+**Anyone within Bluetooth range can connect to an available XRP, control it,
+or rename it.** The firmware requires neither pairing nor encryption.
 
 The Bluetooth name can also be found by connecting the XRP to a computer, navigating to the PICODISK removable drive and opening the `XRP-Status.txt` file. This file contains the firmware version, chip ID, Bluetooth name, and configuration information. It is checked at startup and rewritten only when its contents change. Live Bluetooth diagnostics are available over USB Serial at 115200 baud.
 
@@ -158,7 +133,6 @@ Control packets sent to the XRP use these field bits:
 | 0-3 | Motor 0-3 | `pwm:i16` |
 | 4-7 | Servo 4-7 | `degrees:u8` |
 | 8 | DIO 0-7 | `presentMask:u8`, `valueMask:u8` |
-| 13 | Unpair | Empty. Must be the only field. The XRP returns a command acknowledgement before closing the encrypted link. |
 | 14 | Identify | No payload; must be the only field |
 | 15 | Device name | `length:u8`, followed by `length` printable ASCII bytes |
 
