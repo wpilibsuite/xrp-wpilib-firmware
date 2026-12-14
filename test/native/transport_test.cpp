@@ -2,6 +2,7 @@
 // that can retain SDU buffers and deliver callbacks either inline or later.
 #include "Arduino.h"
 #include "BluetoothLock.h"
+#include "BTstackLib.h"
 #include "bluetooth_transport.h"
 #include "byteutils.h"
 #include "config.h"
@@ -191,6 +192,31 @@ uint16_t little_endian_read_16(const uint8_t* buffer, int pos) {
 void reverse_128(const uint8_t* source, uint8_t* dest) {
   std::reverse_copy(source, source + 16, dest);
 }
+#ifdef XRP_BUSY_PROBE
+unsigned stateQueries = 0;
+uint8_t advType = 0;
+int linkLimit = 1;
+bool hci_can_send_command_packet_now() { return true; }
+uint8_t hci_send_cmd(const hci_cmd_t* command, ...) {
+  requireBluetoothLock();
+  assert(command->opcode == 0x201c && command->format[0] == 0);
+  ++stateQueries;
+  return 0;
+}
+void gap_set_max_number_peripheral_connections(int count) {
+  requireBluetoothLock();
+  assert(count == 1 || (count == 2 && advType == 3));
+  linkLimit = count;
+}
+void gap_advertisements_set_params(uint16_t low, uint16_t high, uint8_t type,
+                                   uint8_t, bd_addr_t, uint8_t, uint8_t) {
+  requireBluetoothLock();
+  assert(!BTstack.advertising);
+  assert(low == high && low == (type == 3 ? 400 : 0x30));
+  advType = type;
+}
+#endif
+
 HCI_STATE hci_get_state() {
   requireBluetoothLock();
   return HCI_STATE_WORKING;
@@ -383,11 +409,55 @@ int main() {
   loop();
   assert(!xrp::testRobotEnabled);
   assert(write(controlHandle, {0, 1, 0, 0, 0}, other) == 0);
+#ifdef XRP_BUSY_PROBE
+  loop();
+  assert(stateQueries == 1);
+  auto probe = [&](std::vector<uint8_t> args) {
+    std::vector<uint8_t> packet{'X', 'P', 0, 0x10, 0};
+    packet.insert(packet.end(), args.begin(), args.end());
+    assert(write(controlHandle, packet, other) == 0);
+    loop();
+    assert(!xrp::testRobotEnabled);
+  };
+  // Truncated replies and controllers missing bit 20 must not enable beacons.
+  emit(hciHandler, {HCI_EVENT_COMMAND_COMPLETE, 0, 1, 0x1c, 0x20, 0});
+  probe({1, 'A'});
+  assert(linkLimit == 1);
+  emit(hciHandler, {HCI_EVENT_COMMAND_COMPLETE, 0, 1, 0x1c, 0x20, 0,
+                    0, 0, 0x20, 0, 0, 0, 0, 0});
+  probe({1, 'A'});
+  assert(linkLimit == 1);
+  emit(hciHandler, {HCI_EVENT_COMMAND_COMPLETE, 0, 1, 0x1c, 0x20, 0,
+                    0, 0, 0x10, 0, 0, 0, 0, 0});
+  probe({1, 1});
+  probe({1, '1', '2', '3', '4', '5', '6', '7', '8', '9'});
+  assert(linkLimit == 1);
+  probe({1, 'T', 'a', 'b', 'l', 'e', ' ', '0', '7'});
+  assert(BTstack.advertising && linkLimit == 2 && advType == 3);
+  assert(BTstack.advLength == 31 && BTstack.advData[0] == 30);
+  assert(BTstack.advData[1] == 0x21 && BTstack.advData[2] == 0x3f);
+  assert(BTstack.advData[17] == 0x7d && BTstack.advData[18] == 1);
+  assert(std::memcmp(BTstack.advData + 23, "Table 07", 8) == 0);
+  for (uint8_t opcode : {6, 8, 10}) {
+    emit(hciHandler, {HCI_EVENT_COMMAND_COMPLETE, 0, 1, opcode, 0x20, 0});
+  }
+  probe({2});
+  assert(sentGatt.back() == std::vector<uint8_t>(
+      {'X', 'P', 0, 0x20, 0, 0, 0x10, 1, 0, 0, 0, 0, 0, 0, 0}));
+  probe({0});
+  assert(!BTstack.advertising && linkLimit == 1 && advType == 0);
+  probe({1, 'X'});
+  assert(BTstack.advLength == 24);
+#endif
   assert(write(controlHandle, {0, 2, 1, 0, 0}, other) == 0);
   loop();
   assert(xrp::testRobotEnabled);
   disconnect(other);
   loop();
+#ifdef XRP_BUSY_PROBE
+  assert(BTstack.advertising && linkLimit == 1 && advType == 0);
+  assert(std::memcmp(BTstack.advData, ad.advertisingData, 31) == 0);
+#endif
   assert(!xrp::testRobotEnabled);
   connectGatt();
 

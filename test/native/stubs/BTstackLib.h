@@ -27,8 +27,22 @@ struct TestBTstack {
     return nextHandle;
   }
   void setup(const char*) { requireBluetoothLock(); }
-  void setAdvData(uint16_t, const uint8_t*) { requireBluetoothLock(); }
+  uint16_t advLength = 0;
+  const uint8_t* advData = nullptr;
+  bool advertising = false;
+  void setAdvData(uint16_t length, const uint8_t* data) {
+    requireBluetoothLock();
+    advLength = length;
+    advData = data;
+  }
   void setScanData(uint16_t, const uint8_t*) { requireBluetoothLock(); }
-  void startAdvertising() { requireBluetoothLock(); }
+  void startAdvertising() {
+    requireBluetoothLock();
+    advertising = true;
+  }
+  void stopAdvertising() {
+    requireBluetoothLock();
+    advertising = false;
+  }
 };
 inline TestBTstack BTstack;
