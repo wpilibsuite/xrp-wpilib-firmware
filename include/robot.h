@@ -38,9 +38,11 @@ float getRangefinderDistance5V();
 void rangefinderPollForData();
 void rangefinderPeriodic();
 
-// Power
+// Configure the ADC for the board's VIN measurement.
 void inputVoltageMeasureInit();
+// Return whether the onboard VIN measurement is ready.
 bool inputVoltageMeasureInitialized();
+// Read VIN in volts, or return -1 before initialization.
 float getInputVoltageMeasure();
 
 } // namespace xrp

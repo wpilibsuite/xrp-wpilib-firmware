@@ -174,8 +174,7 @@ void sendData() {
     ptr += wpilibudp::writeAnalogData(2, xrp::getRangefinderDistance5V(), buffer, ptr);
   }
 
-  // Write the input voltage of the board to Analog input 3
-  if (xrp::inputVoltageMeasureInitialized()){
+  if (xrp::inputVoltageMeasureInitialized()) {
     ptr += wpilibudp::writeAnalogData(3, xrp::getInputVoltageMeasure(), buffer, ptr);
   }
 
@@ -355,8 +354,6 @@ void setup() {
   // TODO enable this via configuration
   xrp::rangefinderInit();
 
-  // NOTE: For now we'll force init the input volage measure
-  // TODO enable this via configuration
   xrp::inputVoltageMeasureInit();
 
   _lastMessageStatusPrint = millis();
