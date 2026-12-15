@@ -20,13 +20,15 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
-        python-version: 3.8
+        python-version: 3.11
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
         pip install platformio
     - name: Build
       run: pio run
+    - name: Native regression tests
+      run: python test/run_native.py
     - name: Rename firmware beta
       run: mv .pio/build/xrp_beta/firmware.uf2 .pio/build/xrp_beta/xrp-wpilib-firmware-beta-${{ env.FIRMWARE_VERSION }}-${{ env.FIRMWARE_COMMIT_SHA }}.uf2
     - uses: actions/upload-artifact@v4
