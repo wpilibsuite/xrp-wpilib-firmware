@@ -86,8 +86,9 @@ As of 10/13/2023, you MUST use the [2024 Beta 1 version](https://github.com/wpil
 | 0             | Left Reflectance  |
 | 1             | Right Reflectance |
 | 2             | Rangefinder       |
+| 3             | Board input (VIN) |
 
-NOTE: The analog I/O mapping assumes that the reflectance sensor and rangefinder are plugged into the XRP as directed in the setup instructions. All analog I/O channels return values in the range 0-5V.
+NOTE: The analog I/O mapping assumes that the reflectance sensor and rangefinder are plugged into the XRP as directed in the setup instructions. Analog inputs 0 through 2 return values in the range 0–5 V.
 
 #### Reflectance Sensors
 The reflectance sensors return a value from 0.0V (white) to 5.0V (black).
@@ -96,6 +97,16 @@ The reflectance sensors return a value from 0.0V (white) to 5.0V (black).
 The maximum range of the rangefinder is 4m, and the minimum detectable range is 2cm. Any values outside of this range will cause the rangefinder to saturate and return the maximum value.
 
 The rangefinder will return a value between 0.0V (min distance) to 5.0V (4m).
+
+#### Board Input Voltage
+Read analog input 3 to get the board supply voltage in volts. This value can
+exceed 5 V. The VIN measurement jumper must be connected. When the board runs
+from USB, the reading reflects that supply.
+
+The [Beta](https://docs.sparkfun.com/SparkFun_XRP_Controller/assets/hardware_files/XRP_Controller_Beta.pdf)
+and [production](https://docs.sparkfun.com/SparkFun_XRP_Controller/assets/hardware_files/SparkFun-XRP-Controller-Schematic.pdf)
+boards use a 100 kΩ / 33 kΩ divider. The firmware converts the 12-bit reading
+using a nominal 3.3 V reference and the divider ratio of 133/33.
 
 ### Motor and Servo Map
 
