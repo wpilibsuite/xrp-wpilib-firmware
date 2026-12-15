@@ -3,15 +3,11 @@
 #include "robot.h"
 #include "watchdog.h"
 #include "imu.h"
-
-// Since we might (nay, will) rollover, the fudge factor lets us deal with cases like
-// 65532, 65533, 0, 65534, 65535 by taking 0 as the new highest seq number
-#define SEQ_FUDGE_FACTOR 5
-#define SEQ_MAX 65535
+#include "packet_sequence.h"
 
 namespace wpilibudp {
 
-uint16_t currMaxSeq = 0;
+static xrp::PacketSequence controlSequence;
 xrp::Watchdog _dsWatchdog{"status"};
 
 bool _processTaggedData(char* buffer, int start, int end) {
@@ -70,7 +66,7 @@ bool dsWatchdogActive() {
 }
 
 void resetState() {
-  currMaxSeq = 0;
+  controlSequence.reset();
 }
 
 bool processPacket(char* buffer, int size) {
@@ -88,19 +84,8 @@ bool processPacket(char* buffer, int size) {
   uint16_t seq = networkToUInt16(buffer);
   uint8_t ctrl = buffer[2];
 
-  // Check if the sequence number exceeds our latest seen seq number
-  if (seq > currMaxSeq) {
-    currMaxSeq = seq;
-  }
-  else {
-    if (SEQ_MAX - seq < SEQ_FUDGE_FACTOR) {
-      // Rollover
-      currMaxSeq = seq;
-    }
-    else {
-      // Not processing this
-      return false;
-    }
+  if (!controlSequence.accept(seq)) {
+    return false;
   }
 
   // Control byte essentially encodes the enabled/disabled state
