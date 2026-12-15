@@ -13,6 +13,7 @@
 
 #include "byteutils.h"
 #include "config.h"
+#include "status_file.h"
 #include "imu.h"
 #include "robot.h"
 #include "wpilibudp.h" 
@@ -61,26 +62,29 @@ uint16_t seq = 0;
 
 // Generate the status text file
 void writeStatusToDisk(NetworkMode netMode, char *chipID) {
-  File f = LittleFS.open("/status.txt", "w");
-
   size_t len;
-  std::string versionString{reinterpret_cast<const char*>(GetResource_VERSION(&len)), len};
-  f.printf("Version: %s\n", versionString.c_str());
-  f.printf("Chip ID: %s\n", chipID);
-  f.printf("WiFi Mode: %s\n", netMode == NetworkMode::AP ? "AP" : "STA");
+  const auto* version = GetResource_VERSION(&len);
+  std::string contents = "Version: ";
+  contents.append(reinterpret_cast<const char*>(version), len);
+  contents += "\nChip ID: ";
+  contents += chipID;
   if (netMode == NetworkMode::AP) {
-    f.printf("AP SSID: %s\n", config.networkConfig.defaultAPName.c_str());
-    f.printf("AP PASS: %s\n", config.networkConfig.defaultAPPassword.c_str());
-    if(config.networkConfig.defaultAPChannel != 0) {
-      f.printf("AP CHAN: %d\n", config.networkConfig.defaultAPChannel);
+    contents += "\nWiFi Mode: AP\nAP SSID: " + config.networkConfig.defaultAPName;
+    contents += "\nAP PASS: " + config.networkConfig.defaultAPPassword;
+    if (config.networkConfig.defaultAPChannel != 0) {
+      contents += "\nAP CHAN: " + std::to_string(config.networkConfig.defaultAPChannel);
     }
+  } else {
+    contents += "\nWiFi Mode: STA\nConnected to ";
+    contents += WiFi.SSID().c_str();
   }
-  else {
-    f.printf("Connected to %s\n", WiFi.SSID().c_str());
-  }
+  contents += "\nIP Address: ";
+  contents += WiFi.localIP().toString().c_str();
+  contents += '\n';
 
-  f.printf("IP Address: %s\n", WiFi.localIP().toString().c_str());
-  f.close();
+  if (!xrp::writeStatusIfChanged(contents)) {
+    debug_log::println("[STATUS] Failed to update status.txt");
+  }
 }
 
 // ==================================================
