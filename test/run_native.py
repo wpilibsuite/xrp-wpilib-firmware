@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run nonblocking serial logging regressions with sanitizers."""
+"""Run native firmware regression tests with sanitizers."""
 import os
 from pathlib import Path
 import shlex
@@ -14,15 +14,17 @@ flags = [
     "-fno-sanitize-recover=all", "-fno-omit-frame-pointer",
     "-I" + str(root / "test/native/stubs"), "-I" + str(root / "include"),
 ]
-suites = {"debug_log": []}
 with tempfile.TemporaryDirectory(prefix="xrp-native-tests-") as build_dir:
-    for suite, sources in suites.items():
+    for test in sorted((root / "test/native").glob("*_test.cpp")):
+        suite = test.stem.removesuffix("_test")
         executable = str(Path(build_dir) / suite)
-        command = compiler + flags + [
-            str(root / ("test/native/" + suite + "_test.cpp")),
-            *(str(root / source) for source in sources),
-            str(root / "src/debug_log.cpp"), str(root / "src/debug_log_usb.cpp"),
-            "-o", executable,
-        ]
+        # Header-only tests have no matching implementation file.
+        source = root / "src" / (suite + ".cpp")
+        command = compiler + flags + [str(test)]
+        if source.is_file():
+            command.append(str(source))
+        if suite == "debug_log":
+            command.append(str(root / "src/debug_log_usb.cpp"))
+        command += ["-o", executable]
         subprocess.run(command, check=True)
         subprocess.run([executable], check=True)
