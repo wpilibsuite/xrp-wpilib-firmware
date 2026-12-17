@@ -6,7 +6,11 @@ Use **Scan** on another computer or the observer in step 3 below. Verify that
 clearing the label shows **In use** and disconnecting restores normal discovery.
 
 The optional probe builds also support test commands to turn advertising on
-and off during a single connection. Only these builds support `busy_probe.py`.
+and off during a single connection. Only these builds support the A/B commands. After scanning, use
+`python3 test/busy_probe.py ADDRESS --discover` with ordinary firmware for a
+fresh read without subscribing. Both transports require python3-dbus and an
+idle dedicated device. Use `--adapter hci0` and add `--random` if applicable.
+Missing metadata fails the L2CAP test. Use `--gatt` for the forced comparison.
 
 ## Run the experiment
 

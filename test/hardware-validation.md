@@ -45,3 +45,36 @@ Raw captures and detailed investigation notes are retained locally under
 Run the native sanitizer suites and both firmware builds as described in
 [README](README). Additional hardware tests, including full physical-link
 reconnects, are also listed there.
+
+## Dynamic SPSM on XRP Beta, December 2026
+
+A USB-powered Beta was tested disabled on Linux 7.0.0-44-generic with
+BlueZ 5.85. The starting 3.0.0 BLE image lacked the SPSM characteristic.
+The application name was preserved. Tests used zero-output controls and
+Identify. No rename or configuration write was requested.
+
+The read-only characteristic `7d2ea28d-f7bd-485d-9d6a-2c3f0b214a3f`
+followed the existing status CCCD. The new client used GATT on the original
+image and after rollback to a build from `439f2667a8`. The old client
+still exchanged packets over both transports on the standard candidate.
+Without clearing the host cache, the independent Linux probe and HALSim
+read 0x0081, then 0x0082 on an isolated test build, then found no number
+on rollback and read 0x0081 on restoration. The alternate image changed
+only the compile-time service number. It is not a release image.
+
+On the restored standard image, 20 spaced and 128 immediate reconnects
+all returned status. The trace showed 148 physical link starts, fresh
+metadata reads and matching channel opens with no packet CCCD writes in
+those cohorts. The median read and channel transactions each took about
+30 ms. Unlike the older retained-link workload, these opens crossed
+physical disconnects. The native 1,024-allocation test separately exercises
+CID recycling. The channel identifier and the SPSM are independent.
+
+Repeat with a known rollback UF2 and the dedicated board disabled. Check
+the address type and chip ID before connecting. Use the discovery-only
+procedure in [busy-probe.md](busy-probe.md), then check with btmon that
+each value read and LE credit-based request occur on the same connection.
+Repeat on a build that sets `XRP_TEST_LE_PSM=0x82` while retaining the
+normal Bluetooth build flags. Restore the standard Beta image afterward.
+Registration failure and missing metadata allocation were exercised in
+native tests. No radio test required a deliberately broken release image.

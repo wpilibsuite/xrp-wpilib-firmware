@@ -84,3 +84,7 @@ Input voltage retest (beta and production boards):
    the switch is on.
 3. Repeat over L2CAP and GATT, after reconnecting, and during Identify. Check
    that voltage, other sensors, and latency continue updating.
+
+The native transport tests cover fresh read-only SPSM metadata, including
+an even number and a registration failure. Run the Linux probe unit tests
+with python3 -m unittest discover -s test -p 'test_busy_probe.py'.
