@@ -80,7 +80,14 @@ struct ConnectionDiagnostics {
 };
 
 constexpr size_t MAX_PACKET_SIZE = 512;
+#ifdef XRP_TEST_LE_PSM
+constexpr unsigned LE_PSM = XRP_TEST_LE_PSM;
+#else
 constexpr unsigned LE_PSM = 0x0081;
+#endif
+static_assert(LE_PSM >= 0x80 && LE_PSM <= 0xff);
+constexpr const char* GATT_PSM_CHARACTERISTIC_UUID =
+    "7d2ea28d-f7bd-485d-9d6a-2c3f0b214a3f";
 constexpr const char* GATT_SERVICE_UUID = "7d2ea28a-f7bd-485d-9d6a-2c3f0b214a3f";
 constexpr const char* GATT_CONTROL_CHARACTERISTIC_UUID =
     "7d2ea28b-f7bd-485d-9d6a-2c3f0b214a3f";
@@ -104,7 +111,9 @@ struct ReceivedPacket {
   char data[MAX_PACKET_SIZE];
 };
 
-enum class ReceiveResult { EMPTY, SESSION_CHANGED, IGNORED, ACCEPTED };
+enum class ReceiveResult {
+  EMPTY, SESSION_CHANGED, IGNORED, ACCEPTED, RADIO_STALLED
+};
 // Report a new session before consuming its first packet. The predicate runs
 // under the Bluetooth lock so acceptance and reply route selection are atomic.
 // Apply hardware commands after readPacket returns ACCEPTED.

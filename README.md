@@ -31,7 +31,7 @@ Upon boot up, the following will happen:
   * The device name can be customized with the Bluetooth configuration in `/config.ini`; the firmware always advertises names with the `WPIXRP-` prefix
   * When idle, the primary advertisement includes the complete Bluetooth device name
   * When idle, the scan response includes the WPILib XRP GATT service UUID `7d2ea28a-f7bd-485d-9d6a-2c3f0b214a3f`
-  * The optional high-performance packet channel uses LE L2CAP Credit-Based Mode on PSM `0x0081`
+  * The optional high-performance packet channel uses LE L2CAP Credit-Based Mode with a GATT-discovered SPSM
 
 For ideal use, the XRP should be placed on a flat surface prior to power up, and if necessary, users can hit the reset button to restart the firmware and IMU calibration process.
 
@@ -120,7 +120,7 @@ The firmware exposes two packet transports:
   * Control property: `WRITE_WITHOUT_RESPONSE`
   * Status characteristic UUID: `7d2ea28c-f7bd-485d-9d6a-2c3f0b214a3f`
   * Status property: `NOTIFY`
-* LE L2CAP Credit-Based Mode PSM: `0x0081`
+* Read-only SPSM characteristic `7d2ea28d-f7bd-485d-9d6a-2c3f0b214a3f` returns two little-endian bytes in the dynamic range `0x0080`–`0x00ff`. The default remains `81 00` for compatibility with older clients. Read it afresh before every LE credit-based channel open, even on a retained link. Use packet GATT if it is missing (older firmware), invalid, unreadable (including registration failure), or the channel is refused. This metadata does not change packet byte order or start a control session.
 
 While connected, controllers supporting simultaneous peripheral and
 non-connectable advertising broadcast usage about once per second to limit
@@ -186,6 +186,16 @@ The XRP status `ctrl` byte is a copy of the most recent accepted control packet 
 Control sequences use 16-bit modular ordering, accepting forward distances of 1–32767 and ignoring duplicates or stale packets. The 500 ms driver-station watchdog measures control age from Bluetooth receipt, including time in the receive queue. On expiration, the firmware disables outputs and resets sequence ordering once.
 
 GATT clients must subscribe to status notifications before writing controls. Disconnecting the link, closing the controlling L2CAP channel, or unsubscribing the controlling GATT client ends the control session. Each new session requires a disabled update before enabling outputs. Closing an unused transport preserves the active transport's commands and sequence ordering.
+
+After an L2CAP close with no GATT owner or packet subscription, firmware
+requests physical disconnect after 300 ms of idle time. An SPSM read or
+incoming channel can allow 150 ms for reopening, capped at 450 ms from
+close. The firmware checks the deadline in the main loop. Allow additional
+time for radio teardown and advertising when switching computers. During
+idle retention the board sends neither busy nor connectable advertisements.
+A reopened channel or GATT subscription restores busy reporting. Control
+ownership ends immediately on controlling channel close. A returning
+client must send a new disabled update even on the same physical link.
 
 The firmware advertises a preferred connection interval of 7.5–15 ms and latency 0. The central device chooses the actual parameters. GATT clients subscribe through the status characteristic's client characteristic configuration descriptor (CCCD). WPILib requires an ATT MTU of at least 95 to receive a full 92-byte status packet with an Identify acknowledgement.
 

@@ -34,6 +34,22 @@ extern "C" {
 #include "gap.h"
 #include "hci.h"
 #include "l2cap.h"
+#ifdef XRP_TEST_HCI
+static bool useHci;
+static bool rejectInline;
+void radio_setup(btstack_packet_handler_t);
+void radio_add(uint16_t);
+unsigned radio_sent();
+unsigned radio_resets();
+HCI_STATE radio_state();
+int radio_power(HCI_POWER_MODE);
+uint8_t radio_disconnect(uint16_t);
+void radio_credit(uint8_t);
+void radio_status(uint8_t);
+void radio_complete(uint16_t, uint8_t);
+void radio_tick();
+void radio_boot(uint8_t);
+#endif
 }
 #include <algorithm>
 #include <cassert>
@@ -62,6 +78,12 @@ uint8_t l2capRequestResult = ERROR_CODE_SUCCESS;
 uint8_t gattRequestResult = ERROR_CODE_SUCCESS;
 unsigned accepts = 0;
 unsigned declines = 0;
+unsigned disconnectRequests = 0;
+unsigned channelCloses = 0;
+uint16_t closedChannel = 0;
+uint8_t disconnectResult = ERROR_CODE_SUCCESS;
+bool inlineDisconnect = false;
+bool inlineOpen = false;
 uint16_t disconnectedHandle = 0xffff;
 
 void emit(btstack_packet_handler_t handler, std::vector<uint8_t> event) {
@@ -121,10 +143,12 @@ void incomingL2cap(uint16_t channelId = cid) {
   little_endian_store_16(event.data(), 13, channelId);
   emit(channelHandler, event);
 }
-void openL2cap(uint16_t channelId = cid, uint16_t mtu = 512) {
+void openL2cap(uint16_t channelId = cid, uint16_t mtu = 512,
+               uint8_t status = 0, uint16_t handle = connection) {
   std::vector<uint8_t> event(23);
   event[0] = L2CAP_EVENT_CBM_CHANNEL_OPENED;
-  little_endian_store_16(event.data(), 10, connection);
+  event[2] = status;
+  little_endian_store_16(event.data(), 10, handle);
   little_endian_store_16(event.data(), 15, channelId);
   little_endian_store_16(event.data(), 21, mtu);
   emit(channelHandler, event);
@@ -170,7 +194,7 @@ void rename(uint16_t seq, const std::string& name) {
 
 // Fake implementations keep the actual library signatures checked by C++.
 extern "C" {
-uint16_t att_db_util_add_characteristic_uuid128(const uint8_t*, uint16_t properties,
+uint16_t att_db_util_add_characteristic_uuid128(const uint8_t* uuid, uint16_t properties,
                                                 uint8_t readPermission,
                                                 uint8_t writePermission,
                                                 uint8_t*, uint16_t) {
@@ -179,6 +203,17 @@ uint16_t att_db_util_add_characteristic_uuid128(const uint8_t*, uint16_t propert
   assert(properties & ATT_PROPERTY_DYNAMIC);
   assert(readPermission == ATT_SECURITY_NONE);
   assert(writePermission == ATT_SECURITY_NONE);
+  const char* ids[] = {bluetooth_transport::GATT_CONTROL_CHARACTERISTIC_UUID,
+                       bluetooth_transport::GATT_STATUS_CHARACTERISTIC_UUID,
+                       bluetooth_transport::GATT_PSM_CHARACTERISTIC_UUID};
+  const uint16_t masks[] = {ATT_PROPERTY_WRITE_WITHOUT_RESPONSE,
+                            ATT_PROPERTY_NOTIFY, ATT_PROPERTY_READ};
+  unsigned index = (handle - 10) / 3;
+  assert(index < 3 && !std::memcmp(uuid, UUID(ids[index]).getUuid(), 16));
+  assert(properties == (masks[index] | ATT_PROPERTY_DYNAMIC));
+#ifdef XRP_TEST_NO_METADATA
+  if (index == 2) return 0;
+#endif
   handle += 3;
   return handle;
 }
@@ -217,7 +252,18 @@ void gap_advertisements_set_params(uint16_t low, uint16_t high, uint8_t type,
 
 HCI_STATE hci_get_state() {
   requireBluetoothLock();
+#ifdef XRP_TEST_HCI
+  if (useHci) return radio_state();
+#endif
   return HCI_STATE_WORKING;
+}
+int hci_power_control(HCI_POWER_MODE mode) {
+  requireBluetoothLock();
+#ifdef XRP_TEST_HCI
+  if (useHci) return radio_power(mode);
+#endif
+  (void)mode;
+  std::abort();
 }
 void hci_add_event_handler(
     btstack_packet_callback_registration_t* registration) {
@@ -277,16 +323,21 @@ uint8_t att_server_notify(hci_con_handle_t, uint16_t, const uint8_t* data,
   sentGatt.emplace_back(data, data + size);
   return ERROR_CODE_SUCCESS;
 }
-uint8_t l2cap_cbm_register_service(btstack_packet_handler_t handler, uint16_t,
+uint8_t l2cap_cbm_register_service(btstack_packet_handler_t handler, uint16_t psm,
                                    gap_security_level_t security) {
   assert(security == LEVEL_0);
   requireBluetoothLock();
+  assert(psm == bluetooth_transport::LE_PSM);
   channelHandler = handler;
+#ifdef XRP_TEST_NO_CHANNEL
+  return ERROR_CODE_MEMORY_CAPACITY_EXCEEDED;
+#endif
   return ERROR_CODE_SUCCESS;
 }
-uint8_t l2cap_cbm_accept_connection(uint16_t, uint8_t*, uint16_t, uint16_t) {
+uint8_t l2cap_cbm_accept_connection(uint16_t channelId, uint8_t*, uint16_t, uint16_t) {
   requireBluetoothLock();
   ++accepts;
+  if (inlineOpen) openL2cap(channelId);
   return ERROR_CODE_SUCCESS;
 }
 uint8_t l2cap_cbm_decline_connection(uint16_t, uint16_t) {
@@ -315,7 +366,9 @@ uint8_t l2cap_send(uint16_t, const uint8_t* data, uint16_t size) {
   borrowedSize = size;
   return ERROR_CODE_SUCCESS;
 }
-uint8_t l2cap_disconnect(uint16_t) {
+uint8_t l2cap_disconnect(uint16_t channelId) {
+  ++channelCloses;
+  closedChannel = channelId;
   requireBluetoothLock();
   return ERROR_CODE_SUCCESS;
 }
@@ -326,7 +379,21 @@ uint16_t l2cap_cbm_available_credits(uint16_t) {
 uint8_t gap_disconnect(hci_con_handle_t handle) {
   requireBluetoothLock();
   disconnectedHandle = handle;
-  return ERROR_CODE_SUCCESS;
+  ++disconnectRequests;
+#ifdef XRP_TEST_HCI
+  if (useHci) {
+    auto result = radio_disconnect(handle);
+    if (rejectInline) {
+      radio_status(ERROR_CODE_COMMAND_DISALLOWED);
+    } else if (inlineDisconnect) {
+      radio_status(0);
+      radio_complete(handle, 0);
+    }
+    return result;
+  }
+#endif
+  if (inlineDisconnect) disconnect(handle);
+  return disconnectResult;
 }
 void gap_local_bd_addr(bd_addr_t address) {
   requireBluetoothLock();
@@ -397,10 +464,43 @@ int main() {
   const auto controlHandle = handles.gattControlValueHandle;
   const auto cccHandle = handles.gattStatusCccHandle;
 
+  constexpr uint16_t psmHandle = 19;
+  assert(cccHandle == 17 && service->start_handle == controlHandle);
+#ifdef XRP_TEST_NO_METADATA
+  assert(service->end_handle == cccHandle);
+#else
+  assert(service->end_handle == psmHandle);
+#endif
+  auto checkRead = [&](uint16_t peer) {
+    uint8_t bytes[2] = {0xff, 0xff};
+    auto read = service->read_callback;
+    auto session = connectionSession();
+    assert(read(peer + 1, psmHandle, 0, bytes, 2) == 0);
+    assert(write(psmHandle, {0, 0}, peer) == ATT_ERROR_WRITE_NOT_PERMITTED);
+#ifdef XRP_TEST_NO_METADATA
+    assert(read(peer, psmHandle, 0, nullptr, 0) == 0);
+#elif defined(XRP_TEST_NO_CHANNEL)
+    assert(read(peer, psmHandle, 0, nullptr, 0) ==
+           ATT_READ_ERROR_CODE_OFFSET + ATT_ERROR_INSUFFICIENT_RESOURCES);
+#else
+    assert(read(peer, psmHandle, 0, nullptr, 0) == 2);
+    assert(read(peer, psmHandle, 0, bytes, 1) == 1 && bytes[0] == LE_PSM);
+    assert(read(peer, psmHandle, 1, bytes + 1, 1) == 1 && bytes[1] == 0);
+    assert(read(peer, psmHandle, 2, bytes, 2) == 0);
+    assert(read(peer, psmHandle, 0, bytes, 2) == 2);
+    assert(bytes[0] == LE_PSM && bytes[1] == 0);
+#endif
+    assert(read(peer, cccHandle, 0, bytes, 2) == 2 && !bytes[0] && !bytes[1]);
+    assert(session == connectionSession() && !connectionDiagnostics().rxQueueUsed);
+  };
+  checkRead(connection);
+
   // A different computer can take over after disconnect without pressing USER.
   disconnect();
+  assert(service->read_callback(connection, psmHandle, 0, nullptr, 0) == 0);
   constexpr uint16_t other = connection + 1;
   connectGatt(other);
+  checkRead(other);
   assert(connected());
   assert(write(cccHandle, {1, 0}, other) == 0);
   assert(write(controlHandle, {0, 0, 1, 0, 0}, other) == 0);
@@ -620,6 +720,7 @@ int main() {
   assert(connectionDiagnostics().rxQueueUsed == 2);
   loop();
   assert(xrp::testRobotEnabled && xrp::testIdentifyCalls == identifies + 2);
+  assert(BTstack.advertising && linkLimit == 2 && advType == 2);
   // An application can disconnect and resubscribe on the same LE link.
   // Flush even a queued disable so it cannot arm the next application.
   assert(write(controlHandle, {0, 8, 0, 0, 0}) == 0);
@@ -713,6 +814,7 @@ int main() {
   for (uint16_t oldSeq : {100, 40000, 65535}) {
     disconnect();
     connectLe();
+    checkRead(connection);
     connectGatt();
     incomingL2cap();
     openL2cap();
@@ -726,6 +828,7 @@ int main() {
     assert(sendPacket("pending", 7));
     disconnect();
     connectGatt();
+    checkRead(connection);
     connectLe();
     incomingL2cap();
     openL2cap();
@@ -746,6 +849,460 @@ int main() {
     loop();
     assert(!xrp::testRobotEnabled && !wpilib_protocol::dsWatchdogActive());
   }
+
+  // An idle link can outlive its channel, never its control session.
+  auto closeChannel = [&] {
+    borrowedSdu = nullptr;
+    l2capRequested = false;
+    emit(channelHandler, {L2CAP_EVENT_CHANNEL_CLOSED, 0, cid, 0});
+  };
+  auto assertSilent = [] {
+    assert(!BTstack.advertising && linkLimit == 1 && advType == 0);
+  };
+  auto assertBusy = [] {
+    assert(BTstack.advertising && linkLimit == 2 && advType == 2);
+    assert(BTstack.advLength == 23 && BTstack.advData[1] == 0x21);
+  };
+  // An accepted reopen may still be waiting for BTstack to send its
+  // response when the physical link reaches its release deadline.
+  auto startRetention = [&] {
+    disconnectedHandle = 0xffff;
+    connectLe();
+    incomingL2cap();
+    openL2cap();
+    control(0, 0);
+    loop();
+    assertBusy();
+    closeChannel();
+    loop();
+    assertSilent();
+    assert(!xrp::testRobotEnabled && !wpilib_protocol::dsWatchdogActive());
+  };
+  auto checkReleased = [&] {
+    assert(!connected());
+    assert(BTstack.advertising && linkLimit == 1 && advType == 0);
+    assert(std::memcmp(BTstack.advData, ad.advertisingData, 31) == 0);
+  };
+#ifdef XRP_TEST_HCI
+  useHci = true;
+  radio_setup(hciHandler);
+  auto advance = [](uint64_t us) {
+    testMicros += us;
+    loop();
+  };
+  auto start = [&] {
+    radio_add(connection);
+    startRetention();
+    advance(300000);
+  };
+  auto terminal = [&] {
+    assertSilent();
+    assert(connected());
+    connectGatt();
+    assert(write(cccHandle, {1, 0}) == ATT_ERROR_WRITE_NOT_PERMITTED);
+    assert(write(controlHandle, {0, 0, 0, 0, 0}) ==
+           ATT_ERROR_WRITE_NOT_PERMITTED);
+    const auto before = channelCloses;
+    incomingL2cap();
+    openL2cap();
+    assert(channelCloses == before + 1);
+    control(1, 0);
+    control(2);
+    checkRead(connection);
+    assert(!connectionDiagnostics().l2capConnected);
+    assert(!connectionDiagnostics().rxQueueUsed);
+    assert(!xrp::testRobotEnabled && !wpilib_protocol::dsWatchdogActive());
+    assertSilent();
+  };
+  auto commandStatus = [](uint8_t result) {
+    BluetoothLock lock;
+    radio_status(result);
+  };
+  auto complete = [](uint8_t result) {
+    BluetoothLock lock;
+    radio_complete(connection, result);
+  };
+  constexpr uint8_t failure = ERROR_CODE_UNSPECIFIED_ERROR;
+  // With no command credit even a successful GAP call just queues the work.
+  radio_credit(0);
+  auto initial = disconnectRequests;
+  start();
+  advance(1000000);
+  assert(disconnectRequests == initial + 1 && radio_sent() == 0);
+  radio_credit(1);
+  commandStatus(0);
+  advance(59000000);
+  assert(disconnectRequests == initial + 1 && radio_sent() == 1);
+  terminal();
+  complete(0);
+  checkReleased();
+
+  for (bool rejected : {true, false}) {
+    auto sent = radio_sent();
+    start();
+    assert(radio_sent() == sent + 1);
+    commandStatus(rejected ? failure : 0);
+    if (!rejected) complete(failure);
+    advance(49999);
+    terminal();
+    assert(radio_sent() == sent + 1);
+    advance(1);
+    assert(radio_sent() == sent + 2);
+    complete(failure);  // stale failure before retry status
+    commandStatus(0);
+    advance(1000000);
+    assert(radio_sent() == sent + 2);
+    terminal();
+    complete(0);
+    checkReleased();
+  }
+
+  // A rejection delivered inside gap_disconnect must survive its return.
+  rejectInline = true;
+  start();
+  rejectInline = false;
+  auto priorSent = radio_sent();
+  advance(50000);
+  assert(radio_sent() == priorSent + 1);
+  commandStatus(0);
+  complete(0);
+  checkReleased();
+
+  start();
+  commandStatus(failure);
+  complete(0);  // peer leaves during backoff
+  auto count = radio_sent();
+  advance(100000);
+  assert(radio_sent() == count);
+  checkReleased();
+
+  start();
+  complete(0);  // peer leaves before status
+  checkReleased();
+  radio_add(connection);
+  connectLe();
+  commandStatus(failure);  // previous generation
+  incomingL2cap();
+  openL2cap();
+  control(1);
+  loop();
+  assert(!xrp::testRobotEnabled);
+  control(2, 0);
+  control(3);
+  loop();
+  assert(xrp::testRobotEnabled);
+  assertBusy();
+  closeChannel();
+  loop();
+  inlineDisconnect = true;
+  advance(300000);
+  inlineDisconnect = false;
+  checkReleased();
+
+  // Three explicit failures, then the real halt timer and HCI Reset.
+  auto resets = radio_resets();
+  count = radio_sent();
+  start();
+  for (unsigned delay : {50000, 100000}) {
+    commandStatus(failure);
+    advance(delay - 1);
+    assert(radio_sent() == ++count);
+    terminal();
+    advance(1);
+  }
+  commandStatus(0);
+  complete(failure);
+  loop();
+  terminal();
+  assert(radio_state() == HCI_STATE_HALTING);
+  {
+    BluetoothLock lock;
+    radio_tick();
+  }
+  assert(radio_state() == HCI_STATE_OFF && radio_sent() == count + 1);
+  terminal();  // synthetic shutdown cleanup must not release the gate
+  loop();
+  assert(radio_resets() == resets + 1);
+  terminal();
+  {
+    BluetoothLock lock;
+    radio_boot(0);
+  }
+  checkReleased();
+  // Same handle is usable again. Lose the next status, then reject Reset.
+  // Even if BTstack reports WORKING, keep the terminal gate closed.
+  count = radio_sent();
+  start();
+  advance(64000000);
+  assert(radio_sent() == count + 1);
+  {
+    BluetoothLock lock;
+    radio_tick();
+  }
+  loop();
+  assert(radio_resets() == resets + 2);
+  {
+    BluetoothLock lock;
+    radio_boot(failure);
+  }
+  terminal();
+  const auto boots = rp2040.restarts;
+  const auto saves = LittleFS.writeOpens;
+  advance(9999999);
+  assert(rp2040.restarts == boots);
+  advance(1);
+  assert(rp2040.restarts == boots + 1 && LittleFS.writeOpens == saves);
+  terminal();
+  return 0;
+#endif
+  for (bool success : {true, false}) {
+    startRetention();
+    const auto session = connectionSession();
+    const auto requests = disconnectRequests;
+    const auto closes = channelCloses;
+    // Two failed attempts extend the grace even without metadata support.
+    testMicros += 250000;
+    incomingL2cap(cid + 1);
+    openL2cap(cid + 1, 512, 1);
+    testMicros += 100000;
+    incomingL2cap(cid + 2);
+    openL2cap(cid + 2, 512, 1);
+    testMicros += 99000;
+    const auto accepted = accepts;
+    incomingL2cap();  // 449 ms
+    loop();
+    assert(accepts == accepted + 1 && disconnectRequests == requests);
+    testMicros += 1000;
+    loop();  // 450 ms
+    assert(disconnectedHandle == connection && disconnectRequests == requests + 1);
+    testMicros += 100;
+    openL2cap(cid, 512, success ? 0 : 1);  // 450.1 ms
+    loop();
+    assert(!connectionDiagnostics().l2capConnected);
+    assert(channelCloses == closes + success);
+    if (success) assert(closedChannel == cid);
+    assertSilent();
+    control(1, 0);
+    control(2);
+    canSend(cid);
+    assert(!connectionDiagnostics().rxQueueUsed);
+    checkRead(connection);
+    for (int i = 0; i < 3; ++i) {
+      testMicros += 500000;
+      loop();
+      assertSilent();
+      assert(connected() && connectionSession() == session);
+      assert(!xrp::testRobotEnabled && !wpilib_protocol::dsWatchdogActive());
+      assert(disconnectRequests == requests + 1);
+    }
+    disconnect();
+    checkReleased();
+  }
+
+  startRetention();
+  const auto requests = disconnectRequests;
+  testMicros += 300000;
+  loop();
+  const auto declined = declines;
+  incomingL2cap();
+  assert(declines == declined + 1);
+  connectGatt();
+  assert(write(cccHandle, {1, 0}) == ATT_ERROR_WRITE_NOT_PERMITTED);
+  assert(write(controlHandle, {0, 0, 0, 0, 0}) == ATT_ERROR_WRITE_NOT_PERMITTED);
+  assert(write(cccHandle, {0, 0}) == 0);
+  checkRead(connection);
+  emit(hciHandler, {BTSTACK_EVENT_STATE, 0, HCI_STATE_WORKING});
+  loop();
+  assertSilent();
+  assert(!connectionDiagnostics().gattNotificationsEnabled);
+  assert(disconnectRequests == requests + 1);
+  disconnect();
+  checkReleased();
+
+  // Same LE handle, new session. An old completion or close must not
+  // consume the new reservation or end the new channel.
+  connectLe();
+  incomingL2cap();
+  auto priorCloses = channelCloses;
+  openL2cap(cid, 512, 1, other);
+  openL2cap(cid, 512, 0, other);
+  assert(!connectionDiagnostics().l2capConnected && channelCloses == priorCloses);
+  openL2cap(cid + 1);
+  openL2cap(cid + 1, 512, 1);
+  openL2cap();
+  emit(channelHandler, {L2CAP_EVENT_CHANNEL_CLOSED, 0, cid + 1, 0});
+  control(1);
+  loop();
+  assertBusy();
+  assert(!xrp::testRobotEnabled);
+  control(2, 0);
+  control(3);
+  loop();
+  assert(xrp::testRobotEnabled && connectionDiagnostics().l2capConnected);
+  disconnect();
+  loop();
+  checkReleased();
+
+  // A rejected GAP request may be retried. Already in progress must not
+  // be retried, and completion can run synchronously inside gap_disconnect.
+  startRetention();
+  auto attempts = disconnectRequests;
+  disconnectResult = ERROR_CODE_MEMORY_CAPACITY_EXCEEDED;
+  testMicros += 300000;
+  loop();
+  assert(disconnectRequests == attempts + 1);
+  assert(write(cccHandle, {1, 0}) == ATT_ERROR_WRITE_NOT_PERMITTED);
+  checkRead(connection);
+  disconnectResult = ERROR_CODE_COMMAND_DISALLOWED;
+  testMicros += 50000;
+  loop();
+  loop();
+  assert(disconnectRequests == attempts + 2);
+  assertSilent();
+  disconnectResult = ERROR_CODE_SUCCESS;
+  disconnect();
+  checkReleased();
+  startRetention();
+  inlineDisconnect = true;
+  testMicros += 300000;
+  loop();
+  inlineDisconnect = false;
+  checkReleased();
+  connectLe();
+  inlineOpen = true;
+  incomingL2cap();
+  inlineOpen = false;
+  loop();
+  assert(connectionDiagnostics().l2capConnected);
+  assertBusy();
+  disconnect();
+  loop();
+
+  // No returning client. The host need not close the physical connection.
+  disconnectedHandle = 0xffff;
+  connectLe();
+  incomingL2cap();
+  openL2cap();
+  control(0, 0);
+  loop();
+  assertBusy();
+  closeChannel();
+  assertSilent();
+  testMicros += 100000;
+  loop();
+  assertSilent();
+  testMicros += 199999;
+  loop();
+  assert(disconnectedHandle == 0xffff);
+  assertSilent();
+  ++testMicros;
+  loop();
+  assert(disconnectedHandle == connection);
+  assertSilent();  // Disconnect requested but the link is still up.
+  loop();
+  assertSilent();
+  disconnect();
+  loop();
+  assert(BTstack.advertising && linkLimit == 1 && advType == 0);
+  assert(std::memcmp(BTstack.advData, ad.advertisingData, 31) == 0);
+
+#if !defined(XRP_TEST_NO_METADATA) && !defined(XRP_TEST_NO_CHANNEL)
+  // A client reading metadata repeatedly without opening cannot pin the link.
+  disconnectedHandle = 0xffff;
+  connectLe();
+  incomingL2cap();
+  openL2cap();
+  loop();
+  assertBusy();
+  closeChannel();
+  for (int i = 0; i < 4; ++i) {
+    testMicros += 100000;
+    checkRead(connection);
+    loop();
+    assertSilent();
+    assert(disconnectedHandle == 0xffff);
+  }
+  testMicros += 50000;
+  loop();
+  assert(disconnectedHandle == connection);
+  disconnect();
+#endif
+
+  disconnectedHandle = 0xffff;
+  connectLe();
+  incomingL2cap();
+  openL2cap();
+  control(40, 0);
+  control(41);
+  loop();
+  assert(xrp::testRobotEnabled);
+  auto oldGeneration = connectionSession();
+  control(42);
+  assert(sendPacket("old", 3));
+  assert(sendPacket("queued", 6));
+  closeChannel();
+  canSend(cid);
+  assert(connectionSession() != oldGeneration);
+  assert(!connectionDiagnostics().txPending && !connectionDiagnostics().rxQueueUsed);
+  loop();
+  assert(!xrp::testRobotEnabled && !wpilib_protocol::dsWatchdogActive());
+  testMicros += 280000;
+  checkRead(connection);
+#if !defined(XRP_TEST_NO_METADATA) && !defined(XRP_TEST_NO_CHANNEL)
+  testMicros += 50000;
+  loop();
+#endif
+  assert(disconnectedHandle == 0xffff);
+  incomingL2cap();
+  openL2cap();
+  control(43);
+  loop();
+  assertBusy();
+  assert(!xrp::testRobotEnabled);
+  control(0, 0);
+  control(1);
+  loop();
+  assert(xrp::testRobotEnabled);
+  testMicros += 210000;
+  loop();
+  assert(disconnectedHandle == 0xffff);
+  closeChannel();
+  loop();
+  // Failed reopen and stale success cannot pin the link.
+  incomingL2cap();
+  loop();
+  assertSilent();
+  openL2cap(cid, 512, 1);
+  openL2cap();
+  testMicros += 299999;
+  loop();
+  assertSilent();
+  assert(disconnectedHandle == 0xffff);
+  ++testMicros;
+  loop();
+  assert(disconnectedHandle == connection);
+  disconnect();
+  disconnectedHandle = 0xffff;
+  connectLe();
+  incomingL2cap();
+  openL2cap();
+  closeChannel();
+  disconnect();
+  connectLe();  // Explicit release and reuse of the handle.
+  testMicros += 600000;
+  loop();
+  assert(disconnectedHandle == 0xffff);
+  incomingL2cap();
+  openL2cap();
+  closeChannel();
+  assert(write(cccHandle, {1, 0}) == 0);
+  loop();
+  assertBusy();
+  testMicros += 600000;
+  loop();
+  assert(disconnectedHandle == 0xffff);
+  disconnect();
+  loop();
 
   connectLe();
   incomingL2cap();

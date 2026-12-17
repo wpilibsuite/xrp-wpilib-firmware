@@ -56,6 +56,35 @@ hci_con_handle_t leConnectionHandle = HCI_CON_HANDLE_INVALID;
 uint16_t l2capChannelId = 0;
 uint16_t pendingL2capChannelId = 0;
 uint32_t connectionGeneration = 0;
+
+// Allow a restarting client to rediscover the service on the same LE link.
+// The control session ends at channel close, regardless of this deadline.
+constexpr uint64_t IDLE_RELEASE_US = 300000;
+constexpr uint64_t REOPEN_GRACE_US = 150000;
+constexpr uint64_t DISCONNECT_BACKOFF_US = 50000;
+constexpr uint8_t MAX_DISCONNECT_ATTEMPTS = 3;
+// A missing event is not proof of failure. Allow two maximum LE supervision
+// intervals before recovering the radio without duplicating a command.
+constexpr uint64_t DISCONNECT_STALL_US = 64000000;
+constexpr uint64_t RADIO_RESTART_TIMEOUT_US = 10000000;
+enum class ReleasePhase : uint8_t {
+  RETAINING,
+  DISCONNECTING,
+  RETRY,
+  RECOVER,
+  STOPPING,
+  STARTING
+};
+struct IdleRelease {
+  hci_con_handle_t handle = HCI_CON_HANDLE_INVALID;
+  uint32_t generation = 0;
+  uint64_t deadline = 0;
+  uint64_t limit = 0;
+  ReleasePhase phase = ReleasePhase::RETAINING;
+  uint8_t attempts = 0;
+  bool resetConfirmed = false;
+};
+IdleRelease idleRelease;
 hci_con_handle_t l2capConnectionHandle = HCI_CON_HANDLE_INVALID;
 uint16_t l2capRemoteMtu = MAX_PACKET_SIZE;
 
@@ -63,6 +92,8 @@ hci_con_handle_t gattConnectionHandle = HCI_CON_HANDLE_INVALID;
 uint16_t gattControlValueHandle = 0;
 uint16_t gattStatusValueHandle = 0;
 uint16_t gattStatusCccHandle = 0;
+uint16_t gattPsmValueHandle = 0;
+bool l2capRegistered = false;
 uint16_t gattPayloadMtu = DEFAULT_GATT_PAYLOAD_MTU;
 bool gattNotificationsEnabled = false;
 
@@ -529,26 +560,110 @@ void restartAdvertisingIfIdle(const char* reason) {
   startAdvertising(reason);
 }
 
-void disconnectHandle(hci_con_handle_t handle, const char* reason) {
+bool disconnectHandle(hci_con_handle_t handle, const char* reason) {
   if (handle == HCI_CON_HANDLE_INVALID) {
-    return;
+    return false;
   }
 
   debug_log::log("[BT] Disconnecting LE link handle=0x%04x (%s)\n",
                 handle, reason);
   uint8_t result = gap_disconnect(handle);
-  if (result != ERROR_CODE_SUCCESS && result != ERROR_CODE_COMMAND_DISALLOWED) {
-    debug_log::log("[BT] LE disconnect request failed: 0x%02x\n", result);
+  // BTstack returns COMMAND_DISALLOWED for an already queued disconnect.
+  if (result == ERROR_CODE_SUCCESS || result == ERROR_CODE_COMMAND_DISALLOWED) {
+    return true;
+  }
+  debug_log::log("[BT] LE disconnect request failed: 0x%02x\n", result);
+  return false;
+}
+
+bool releaseCommitted(hci_con_handle_t handle) {
+  return idleRelease.handle == handle &&
+         idleRelease.generation == connectionGeneration &&
+         idleRelease.phase != ReleasePhase::RETAINING;
+}
+
+void noteReopen(hci_con_handle_t handle) {
+  if (idleRelease.handle != handle ||
+      idleRelease.generation != connectionGeneration ||
+      idleRelease.phase != ReleasePhase::RETAINING) return;
+  uint64_t deadline = time_us_64() + REOPEN_GRACE_US;
+  if (deadline > idleRelease.deadline) {
+    idleRelease.deadline = deadline < idleRelease.limit ? deadline : idleRelease.limit;
   }
 }
 
-void disconnectLeConnection(const char* reason) {
-  if (leConnectionHandle == HCI_CON_HANDLE_INVALID) {
-    restartAdvertisingIfIdle(reason);
+// Called by the local hci.c override under the Bluetooth lock. Returning
+// true lets BTstack rearm this connection for a subsequent GAP request.
+// Never issue commands from inside its status/completion handler.
+extern "C" bool xrp_disconnect_failed(hci_con_handle_t handle, uint8_t status) {
+  if (!releaseCommitted(handle) ||
+      idleRelease.phase != ReleasePhase::DISCONNECTING)
+    return false;
+  debug_log::log("[BT] Disconnect attempt %u failed: 0x%02x\n",
+                 idleRelease.attempts, status);
+  if (idleRelease.attempts >= MAX_DISCONNECT_ATTEMPTS) {
+    idleRelease.phase = ReleasePhase::RECOVER;
+    return false;
+  }
+  idleRelease.phase = ReleasePhase::RETRY;
+  idleRelease.deadline =
+      time_us_64() + (DISCONNECT_BACKOFF_US << (idleRelease.attempts - 1));
+  return true;
+}
+
+bool restartingRadio() {
+  return idleRelease.phase == ReleasePhase::STOPPING ||
+         idleRelease.phase == ReleasePhase::STARTING;
+}
+
+// Called under BluetoothLock, just like the channel and ATT callbacks.
+void pollIdleRelease() {
+  if (idleRelease.handle == HCI_CON_HANDLE_INVALID) return;
+  if (idleRelease.handle != leConnectionHandle ||
+      idleRelease.generation != connectionGeneration) {
+    idleRelease = {};
+    return;
+  }
+  if (restartingRadio()) {
+    if (idleRelease.phase == ReleasePhase::STOPPING &&
+        hci_get_state() == HCI_STATE_OFF) {
+      idleRelease.phase = ReleasePhase::STARTING;
+      hci_power_control(HCI_POWER_ON);
+    }
+    return;
+  }
+  if (idleRelease.phase == ReleasePhase::RETAINING &&
+      (l2capChannelId || gattNotificationsEnabled ||
+       activeTransport != Transport::TRANSPORT_NONE)) {
+    idleRelease = {};
+    return;
+  }
+  const auto now = time_us_64();
+  if (idleRelease.phase != ReleasePhase::RECOVER && now < idleRelease.deadline)
+    return;
+  if (idleRelease.phase == ReleasePhase::RECOVER ||
+      idleRelease.phase == ReleasePhase::DISCONNECTING) {
+    // BTstack owns shutdown, including its one-second halt watchdog. On
+    // power-up it issues HCI Reset before returning to WORKING.
+    debug_log::println("[BT] Restarting radio after disconnect failure");
+    idleRelease.phase = ReleasePhase::STOPPING;
+    idleRelease.deadline = now + RADIO_RESTART_TIMEOUT_US;
+    hci_power_control(HCI_POWER_OFF);
     return;
   }
 
-  disconnectHandle(leConnectionHandle, reason);
+  // Commit before entering BTstack. A late open now takes the unmatched
+  // completion path, and gap_disconnect can complete inline.
+  pendingL2capChannelId = 0;
+  idleRelease.phase = ReleasePhase::DISCONNECTING;
+  idleRelease.deadline = now + DISCONNECT_STALL_US;
+  ++idleRelease.attempts;
+  auto handle = leConnectionHandle;
+  auto generation = connectionGeneration;
+  if (!disconnectHandle(handle, "idle after L2CAP close") &&
+      generation == connectionGeneration && releaseCommitted(handle)) {
+    xrp_disconnect_failed(handle, ERROR_CODE_UNSPECIFIED_ERROR);
+  }
 }
 
 bool isForeignLeHandle(hci_con_handle_t handle) {
@@ -581,6 +696,7 @@ void handleLeConnected(hci_con_handle_t handle, uint16_t interval,
     return;
   }
 
+  idleRelease = {};
   leConnectionHandle = handle;
   ++connectionGeneration;
   recordConnectionParameters(interval, latency, supervisionTimeout);
@@ -592,8 +708,20 @@ void handleLeConnected(hci_con_handle_t handle, uint16_t interval,
 
 uint16_t handleGattRead(hci_con_handle_t handle, uint16_t attributeHandle,
                         uint16_t offset, uint8_t* buffer, uint16_t bufferSize) {
-  if (handle != effectiveGattHandle() ||
-      attributeHandle != gattStatusCccHandle) {
+  if (handle == HCI_CON_HANDLE_INVALID || handle != effectiveGattHandle()) {
+    return 0;
+  }
+  if (gattPsmValueHandle && attributeHandle == gattPsmValueHandle) {
+    if (!l2capRegistered) {
+      return ATT_READ_ERROR_CODE_OFFSET + ATT_ERROR_INSUFFICIENT_RESOURCES;
+    }
+    if (!offset && buffer && bufferSize) noteReopen(handle);
+    uint8_t value[2];
+    little_endian_store_16(value, 0, LE_PSM);
+    return att_read_callback_handle_blob(value, sizeof(value), offset, buffer,
+                                         bufferSize);
+  }
+  if (attributeHandle != gattStatusCccHandle) {
     return 0;
   }
 
@@ -619,7 +747,9 @@ int handleGattWrite(hci_con_handle_t handle, uint16_t attributeHandle,
   }
 
   if (attributeHandle == gattControlValueHandle) {
-    if (!gattNotificationsEnabled) return ATT_ERROR_WRITE_NOT_PERMITTED;
+    if (!gattNotificationsEnabled || releaseCommitted(handle)) {
+      return ATT_ERROR_WRITE_NOT_PERMITTED;
+    }
     ++connectionInfo.gattControlPacketsReceived;
     if (bufferSize == 0 || bufferSize > MAX_PACKET_SIZE) {
       return ATT_ERROR_INVALID_ATTRIBUTE_VALUE_LENGTH;
@@ -638,10 +768,14 @@ int handleGattWrite(hci_con_handle_t handle, uint16_t attributeHandle,
             GATT_CLIENT_CHARACTERISTICS_CONFIGURATION_NOTIFICATION) {
       return ATT_ERROR_VALUE_NOT_ALLOWED;
     }
+    if (configuration && releaseCommitted(handle)) {
+      return ATT_ERROR_WRITE_NOT_PERMITTED;
+    }
     ++connectionInfo.gattCccdWrites;
     if (configuration == 0) {
       endGattSubscription();
     } else {
+      idleRelease = {};
       gattNotificationsEnabled = true;
       requestCanSend();
     }
@@ -653,7 +787,8 @@ int handleGattWrite(hci_con_handle_t handle, uint16_t attributeHandle,
   return ATT_ERROR_WRITE_NOT_PERMITTED;
 }
 
-void addGattService() {
+bool addGattService() {
+  static UUID psmUuid(GATT_PSM_CHARACTERISTIC_UUID);
   static UUID serviceUuid(GATT_SERVICE_UUID);
   static UUID controlUuid(GATT_CONTROL_CHARACTERISTIC_UUID);
   static UUID statusUuid(GATT_STATUS_CHARACTERISTIC_UUID);
@@ -666,18 +801,63 @@ void addGattService() {
   gattStatusValueHandle = att_db_util_add_characteristic_uuid128(
       statusUuid.getUuid(), ATT_PROPERTY_NOTIFY | ATT_PROPERTY_DYNAMIC,
       ATT_SECURITY_NONE, ATT_SECURITY_NONE, nullptr, 0);
+  if (!gattControlValueHandle || gattStatusValueHandle <= gattControlValueHandle ||
+      gattStatusValueHandle == 0xffff) {
+    return false;
+  }
   gattStatusCccHandle = gattStatusValueHandle + 1;
+  gattPsmValueHandle = att_db_util_add_characteristic_uuid128(
+      psmUuid.getUuid(), ATT_PROPERTY_READ | ATT_PROPERTY_DYNAMIC,
+      ATT_SECURITY_NONE, ATT_SECURITY_NONE, nullptr, 0);
+  if (gattPsmValueHandle <= gattStatusCccHandle) {
+    gattPsmValueHandle = 0;
+  }
 
   // The Arduino wrapper discards connection handles, offsets, transaction
   // modes, and write errors. Register the native ATT callbacks after setup().
   gattServiceHandler.start_handle = gattControlValueHandle;
-  gattServiceHandler.end_handle = gattStatusCccHandle;
+  gattServiceHandler.end_handle = gattPsmValueHandle ? gattPsmValueHandle : gattStatusCccHandle;
   gattServiceHandler.read_callback = &handleGattRead;
   gattServiceHandler.write_callback = &handleGattWrite;
+  return true;
+}
+
+void clearPhysicalConnection() {
+  idleRelease = {};
+  ++connectionGeneration;
+  leConnectionHandle = HCI_CON_HANDLE_INVALID;
+  recordConnectionParameters(0, 0, 0);
+  clearL2capConnection();
+  clearGattConnection();
+  clearRxQueue();
 }
 
 void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
                    uint16_t size) {
+  // During power-down BTstack emits cleanup events even when the controller
+  // has not confirmed disconnect. Only a completed restart releases the gate.
+  if (restartingRadio()) {
+    if (packetType != HCI_EVENT_PACKET) return;
+    const auto event = hci_event_packet_get_type(packet);
+    if (idleRelease.phase == ReleasePhase::STARTING) {
+      // BTstack can advance initialization even on a failed Reset.
+      if (event == HCI_EVENT_COMMAND_COMPLETE && size >= 6 &&
+          hci_event_command_complete_get_command_opcode(packet) ==
+              HCI_OPCODE_HCI_RESET) {
+        idleRelease.resetConfirmed = packet[5] == ERROR_CODE_SUCCESS;
+      }
+      if (idleRelease.resetConfirmed && event == BTSTACK_EVENT_STATE &&
+          btstack_event_state_get_state(packet) == HCI_STATE_WORKING &&
+          hci_get_state() == HCI_STATE_WORKING) {
+        clearPhysicalConnection();
+        restartAdvertisingIfIdle("radio recovered");
+      }
+    }
+    // Keep declining requests and closing unclaimed channels until shutdown.
+    if (event != L2CAP_EVENT_CBM_INCOMING_CONNECTION &&
+        event != L2CAP_EVENT_CBM_CHANNEL_OPENED)
+      return;
+  }
   switch (packetType) {
     case HCI_EVENT_PACKET:
       switch (hci_event_packet_get_type(packet)) {
@@ -686,24 +866,23 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
           break;
         case BTSTACK_EVENT_STATE:
           if (btstack_event_state_get_state(packet) == HCI_STATE_WORKING) {
-            startAdvertising("HCI working");
+            restartAdvertisingIfIdle("HCI working");
           }
           break;
 
         case HCI_EVENT_DISCONNECTION_COMPLETE: {
           hci_con_handle_t handle =
               hci_event_disconnection_complete_get_connection_handle(packet);
+          if (hci_event_disconnection_complete_get_status(packet) !=
+              ERROR_CODE_SUCCESS) {
+            break;
+          }
           uint8_t reason = hci_event_disconnection_complete_get_reason(packet);
           debug_log::log("[BT] LE disconnected handle=0x%04x reason=0x%02x\n",
                         handle, reason);
           if (handle == leConnectionHandle) {
             connectionInfo.lastDisconnectReason = reason;
-            ++connectionGeneration;
-            leConnectionHandle = HCI_CON_HANDLE_INVALID;
-            recordConnectionParameters(0, 0, 0);
-            clearL2capConnection();
-            clearGattConnection();
-            clearRxQueue();
+            clearPhysicalConnection();
           } else {
             if (handle == l2capConnectionHandle) {
               clearL2capConnection();
@@ -858,7 +1037,8 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
             break;
           }
 
-          if (l2capChannelId != 0 || pendingL2capChannelId != 0) {
+          if (releaseCommitted(handle) || l2capChannelId != 0 ||
+              pendingL2capChannelId != 0) {
             ++connectionInfo.rejectedL2capConnections;
             debug_log::log(
                 "[BT] Declining extra L2CAP CBM connection cid=0x%04x "
@@ -874,6 +1054,7 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
               localCid, psm);
           // Reserve our single receive buffer before accept: opening may be
           // deferred, or may complete synchronously inside this call.
+          noteReopen(handle);
           pendingL2capChannelId = localCid;
           uint8_t result = l2cap_cbm_accept_connection(
               localCid, l2capReceiveBuffer, sizeof(l2capReceiveBuffer),
@@ -891,25 +1072,22 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
               l2cap_event_cbm_channel_opened_get_handle(packet);
           uint16_t localCid =
               l2cap_event_cbm_channel_opened_get_local_cid(packet);
-          if (localCid == pendingL2capChannelId) {
-            pendingL2capChannelId = 0;
+          // A late success after release is unclaimed. Never close a
+          // reused CID or consume a newer connection's reservation.
+          if (!localCid || localCid != pendingL2capChannelId ||
+              isForeignLeHandle(handle)) {
+            if (status == ERROR_CODE_SUCCESS && localCid &&
+                localCid != l2capChannelId && localCid != pendingL2capChannelId) {
+              l2cap_disconnect(localCid);
+            }
+            break;
           }
+          pendingL2capChannelId = 0;
           if (status != ERROR_CODE_SUCCESS) {
             debug_log::log("[BT] L2CAP CBM open failed: 0x%02x\n", status);
             if (localCid == l2capChannelId) {
               clearL2capConnection();
             }
-            break;
-          }
-
-          if (isForeignLeHandle(handle)) {
-            ++connectionInfo.rejectedL2capConnections;
-            debug_log::log(
-                "[BT] Closing L2CAP channel from extra LE handle=0x%04x "
-                "active=0x%04x cid=0x%04x\n",
-                handle, leConnectionHandle, localCid);
-            l2cap_disconnect(localCid);
-            disconnectHandle(handle, "busy L2CAP open");
             break;
           }
 
@@ -926,6 +1104,7 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
           if (leConnectionHandle == HCI_CON_HANDLE_INVALID) {
             handleLeConnected(handle, 0, 0, 0, "L2CAP opened");
           }
+          idleRelease = {};
           l2capConnectionHandle = handle;
           l2capChannelId = localCid;
           l2capRemoteMtu =
@@ -943,7 +1122,7 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
           if (closedCid == pendingL2capChannelId) {
             pendingL2capChannelId = 0;
           }
-          bool wasPacketChannel = closedCid == l2capChannelId;
+          bool wasPacketChannel = closedCid && closedCid == l2capChannelId;
           debug_log::log("[BT] L2CAP channel closed cid=0x%04x\n", closedCid);
           if (wasPacketChannel) {
             bool gattOwnsControl = activeTransport == Transport::TRANSPORT_GATT;
@@ -955,8 +1134,11 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
               finishPendingTx();
             }
             clearL2capConnection();
-            if (!gattOwnsControl && !gattNotificationsEnabled) {
-              disconnectLeConnection("L2CAP close");
+            if (!gattOwnsControl && !gattNotificationsEnabled &&
+                leConnectionHandle != HCI_CON_HANDLE_INVALID) {
+              uint64_t deadline = time_us_64() + IDLE_RELEASE_US;
+              idleRelease = {leConnectionHandle, connectionGeneration, deadline,
+                             deadline + REOPEN_GRACE_US};
             } else {
               restartAdvertisingIfIdle("L2CAP close");
             }
@@ -974,7 +1156,7 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
       break;
 
     case L2CAP_DATA_PACKET:
-      if (channel == l2capChannelId) {
+      if (channel && channel == l2capChannelId) {
         queueIncomingPacket(packet, size, Transport::TRANSPORT_L2CAP);
       }
       break;
@@ -991,6 +1173,7 @@ void begin(const char* deviceName) {
   pico_get_unique_board_id(&boardId);
   BluetoothLock lock;
   memcpy(busy_advertising::beacon + 19, boardId.id + 4, 4);
+  idleRelease = {};
   leConnectionHandle = HCI_CON_HANDLE_INVALID;
   clearL2capConnection();
   clearGattConnection();
@@ -1001,9 +1184,10 @@ void begin(const char* deviceName) {
   advertisedDeviceName[sizeof(advertisedDeviceName) - 1] = '\0';
 
   addGapService(deviceName);
-  addGattService();
+  l2capRegistered = false;
+  bool haveGatt = addGattService();
   BTstack.setup(deviceName);
-  att_server_register_service_handler(&gattServiceHandler);
+  if (haveGatt) att_server_register_service_handler(&gattServiceHandler);
 
   hciEventRegistration.callback = &packetHandler;
   hci_add_event_handler(&hciEventRegistration);
@@ -1014,6 +1198,7 @@ void begin(const char* deviceName) {
   l2cap_add_event_handler(&l2capEventRegistration);
 
   uint8_t result = l2cap_cbm_register_service(&packetHandler, LE_PSM, LEVEL_0);
+  l2capRegistered = result == ERROR_CODE_SUCCESS;
   if (result != ERROR_CODE_SUCCESS) {
     debug_log::log("[BT] Failed to register L2CAP CBM service: 0x%02x\n",
                   result);
@@ -1119,11 +1304,22 @@ void localAddress(char* buffer, size_t bufferSize) {
 ReceiveResult readPacket(uint32_t& session, ReceivedPacket& packet,
                          bool (*accept)(char*, int, uint64_t)) {
   BluetoothLock lock;
-  busy_advertising::poll(leConnectionHandle != HCI_CON_HANDLE_INVALID,
-                         advertisedDeviceName);
+  pollIdleRelease();
+  // An idle retained link has no controller. Stay silent until a channel
+  // opens, notifications resume, or physical disconnect restores discovery.
+  if (!restartingRadio()) {
+    bool busy = leConnectionHandle != HCI_CON_HANDLE_INVALID &&
+                idleRelease.handle == HCI_CON_HANDLE_INVALID;
+    busy_advertising::poll(busy, advertisedDeviceName);
+  }
   if (session != connectionGeneration) {
     session = connectionGeneration;
     return ReceiveResult::SESSION_CHANGED;
+  }
+  if (restartingRadio()) {
+    if (time_us_64() >= idleRelease.deadline)
+      return ReceiveResult::RADIO_STALLED;
+    return ReceiveResult::EMPTY;
   }
   if (rxReadIndex == rxWriteIndex) {
     return ReceiveResult::EMPTY;
