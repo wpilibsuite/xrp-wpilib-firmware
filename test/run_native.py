@@ -34,7 +34,8 @@ suites = {
                   "src/wpilib_protocol.cpp", "src/byteutils.cpp", "src/watchdog.cpp",
                   "src/input_voltage.cpp", "src/status_file.cpp"],
 }
-suites["transport_probe"] = suites["transport"]
+for variant in ("probe", "even", "unavailable", "no_metadata"):
+    suites["transport_" + variant] = suites["transport"]
 for test in sorted((root / "test/native").glob("*_test.cpp")):
     suite = test.stem.removesuffix("_test")
     source = f"src/{suite}.cpp"
@@ -43,12 +44,18 @@ for test in sorted((root / "test/native").glob("*_test.cpp")):
 with tempfile.TemporaryDirectory(prefix="xrp-native-tests-") as build_dir:
     for suite, sources in suites.items():
         extra_flags = []
-        source_suite = "transport" if suite == "transport_probe" else suite
+        source_suite = "transport" if suite.startswith("transport_") else suite
         if source_suite == "transport":
             extra_flags = ["-DENABLE_BLE", "-isystem", str(btstack),
                            "-isystem", str(framework / "include/rp2040")]
         if suite == "transport_probe":
             extra_flags.append("-DXRP_BUSY_PROBE")
+        if suite == "transport_even":
+            extra_flags.append("-DXRP_TEST_LE_PSM=0x82")
+        if suite == "transport_no_metadata":
+            extra_flags.append("-DXRP_TEST_NO_METADATA")
+        if suite == "transport_unavailable":
+            extra_flags.append("-DXRP_TEST_NO_CHANNEL")
         executable = str(Path(build_dir) / suite)
         command = compiler + flags + extra_flags + [
             str(root / ("test/native/" + source_suite + "_test.cpp")),

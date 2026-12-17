@@ -170,7 +170,7 @@ void rename(uint16_t seq, const std::string& name) {
 
 // Fake implementations keep the actual library signatures checked by C++.
 extern "C" {
-uint16_t att_db_util_add_characteristic_uuid128(const uint8_t*, uint16_t properties,
+uint16_t att_db_util_add_characteristic_uuid128(const uint8_t* uuid, uint16_t properties,
                                                 uint8_t readPermission,
                                                 uint8_t writePermission,
                                                 uint8_t*, uint16_t) {
@@ -179,6 +179,17 @@ uint16_t att_db_util_add_characteristic_uuid128(const uint8_t*, uint16_t propert
   assert(properties & ATT_PROPERTY_DYNAMIC);
   assert(readPermission == ATT_SECURITY_NONE);
   assert(writePermission == ATT_SECURITY_NONE);
+  const char* ids[] = {bluetooth_transport::GATT_CONTROL_CHARACTERISTIC_UUID,
+                       bluetooth_transport::GATT_STATUS_CHARACTERISTIC_UUID,
+                       bluetooth_transport::GATT_PSM_CHARACTERISTIC_UUID};
+  const uint16_t masks[] = {ATT_PROPERTY_WRITE_WITHOUT_RESPONSE,
+                            ATT_PROPERTY_NOTIFY, ATT_PROPERTY_READ};
+  unsigned index = (handle - 10) / 3;
+  assert(index < 3 && !std::memcmp(uuid, UUID(ids[index]).getUuid(), 16));
+  assert(properties == (masks[index] | ATT_PROPERTY_DYNAMIC));
+#ifdef XRP_TEST_NO_METADATA
+  if (index == 2) return 0;
+#endif
   handle += 3;
   return handle;
 }
@@ -277,11 +288,15 @@ uint8_t att_server_notify(hci_con_handle_t, uint16_t, const uint8_t* data,
   sentGatt.emplace_back(data, data + size);
   return ERROR_CODE_SUCCESS;
 }
-uint8_t l2cap_cbm_register_service(btstack_packet_handler_t handler, uint16_t,
+uint8_t l2cap_cbm_register_service(btstack_packet_handler_t handler, uint16_t psm,
                                    gap_security_level_t security) {
   assert(security == LEVEL_0);
   requireBluetoothLock();
+  assert(psm == bluetooth_transport::LE_PSM);
   channelHandler = handler;
+#ifdef XRP_TEST_NO_CHANNEL
+  return ERROR_CODE_MEMORY_CAPACITY_EXCEEDED;
+#endif
   return ERROR_CODE_SUCCESS;
 }
 uint8_t l2cap_cbm_accept_connection(uint16_t, uint8_t*, uint16_t, uint16_t) {
@@ -397,10 +412,43 @@ int main() {
   const auto controlHandle = handles.gattControlValueHandle;
   const auto cccHandle = handles.gattStatusCccHandle;
 
+  constexpr uint16_t psmHandle = 19;
+  assert(cccHandle == 17 && service->start_handle == controlHandle);
+#ifdef XRP_TEST_NO_METADATA
+  assert(service->end_handle == cccHandle);
+#else
+  assert(service->end_handle == psmHandle);
+#endif
+  auto checkRead = [&](uint16_t peer) {
+    uint8_t bytes[2] = {0xff, 0xff};
+    auto read = service->read_callback;
+    auto session = connectionSession();
+    assert(read(peer + 1, psmHandle, 0, bytes, 2) == 0);
+    assert(write(psmHandle, {0, 0}, peer) == ATT_ERROR_WRITE_NOT_PERMITTED);
+#ifdef XRP_TEST_NO_METADATA
+    assert(read(peer, psmHandle, 0, nullptr, 0) == 0);
+#elif defined(XRP_TEST_NO_CHANNEL)
+    assert(read(peer, psmHandle, 0, nullptr, 0) ==
+           ATT_READ_ERROR_CODE_OFFSET + ATT_ERROR_INSUFFICIENT_RESOURCES);
+#else
+    assert(read(peer, psmHandle, 0, nullptr, 0) == 2);
+    assert(read(peer, psmHandle, 0, bytes, 1) == 1 && bytes[0] == LE_PSM);
+    assert(read(peer, psmHandle, 1, bytes + 1, 1) == 1 && bytes[1] == 0);
+    assert(read(peer, psmHandle, 2, bytes, 2) == 0);
+    assert(read(peer, psmHandle, 0, bytes, 2) == 2);
+    assert(bytes[0] == LE_PSM && bytes[1] == 0);
+#endif
+    assert(read(peer, cccHandle, 0, bytes, 2) == 2 && !bytes[0] && !bytes[1]);
+    assert(session == connectionSession() && !connectionDiagnostics().rxQueueUsed);
+  };
+  checkRead(connection);
+
   // A different computer can take over after disconnect without pressing USER.
   disconnect();
+  assert(service->read_callback(connection, psmHandle, 0, nullptr, 0) == 0);
   constexpr uint16_t other = connection + 1;
   connectGatt(other);
+  checkRead(other);
   assert(connected());
   assert(write(cccHandle, {1, 0}, other) == 0);
   assert(write(controlHandle, {0, 0, 1, 0, 0}, other) == 0);
@@ -713,6 +761,7 @@ int main() {
   for (uint16_t oldSeq : {100, 40000, 65535}) {
     disconnect();
     connectLe();
+    checkRead(connection);
     connectGatt();
     incomingL2cap();
     openL2cap();
@@ -726,6 +775,7 @@ int main() {
     assert(sendPacket("pending", 7));
     disconnect();
     connectGatt();
+    checkRead(connection);
     connectLe();
     incomingL2cap();
     openL2cap();

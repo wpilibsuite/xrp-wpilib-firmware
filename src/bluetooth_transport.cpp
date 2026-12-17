@@ -63,6 +63,8 @@ hci_con_handle_t gattConnectionHandle = HCI_CON_HANDLE_INVALID;
 uint16_t gattControlValueHandle = 0;
 uint16_t gattStatusValueHandle = 0;
 uint16_t gattStatusCccHandle = 0;
+uint16_t gattPsmValueHandle = 0;
+bool l2capRegistered = false;
 uint16_t gattPayloadMtu = DEFAULT_GATT_PAYLOAD_MTU;
 bool gattNotificationsEnabled = false;
 
@@ -592,8 +594,19 @@ void handleLeConnected(hci_con_handle_t handle, uint16_t interval,
 
 uint16_t handleGattRead(hci_con_handle_t handle, uint16_t attributeHandle,
                         uint16_t offset, uint8_t* buffer, uint16_t bufferSize) {
-  if (handle != effectiveGattHandle() ||
-      attributeHandle != gattStatusCccHandle) {
+  if (handle == HCI_CON_HANDLE_INVALID || handle != effectiveGattHandle()) {
+    return 0;
+  }
+  if (gattPsmValueHandle && attributeHandle == gattPsmValueHandle) {
+    if (!l2capRegistered) {
+      return ATT_READ_ERROR_CODE_OFFSET + ATT_ERROR_INSUFFICIENT_RESOURCES;
+    }
+    uint8_t value[2];
+    little_endian_store_16(value, 0, LE_PSM);
+    return att_read_callback_handle_blob(value, sizeof(value), offset, buffer,
+                                         bufferSize);
+  }
+  if (attributeHandle != gattStatusCccHandle) {
     return 0;
   }
 
@@ -653,7 +666,8 @@ int handleGattWrite(hci_con_handle_t handle, uint16_t attributeHandle,
   return ATT_ERROR_WRITE_NOT_PERMITTED;
 }
 
-void addGattService() {
+bool addGattService() {
+  static UUID psmUuid(GATT_PSM_CHARACTERISTIC_UUID);
   static UUID serviceUuid(GATT_SERVICE_UUID);
   static UUID controlUuid(GATT_CONTROL_CHARACTERISTIC_UUID);
   static UUID statusUuid(GATT_STATUS_CHARACTERISTIC_UUID);
@@ -666,14 +680,25 @@ void addGattService() {
   gattStatusValueHandle = att_db_util_add_characteristic_uuid128(
       statusUuid.getUuid(), ATT_PROPERTY_NOTIFY | ATT_PROPERTY_DYNAMIC,
       ATT_SECURITY_NONE, ATT_SECURITY_NONE, nullptr, 0);
+  if (!gattControlValueHandle || gattStatusValueHandle <= gattControlValueHandle ||
+      gattStatusValueHandle == 0xffff) {
+    return false;
+  }
   gattStatusCccHandle = gattStatusValueHandle + 1;
+  gattPsmValueHandle = att_db_util_add_characteristic_uuid128(
+      psmUuid.getUuid(), ATT_PROPERTY_READ | ATT_PROPERTY_DYNAMIC,
+      ATT_SECURITY_NONE, ATT_SECURITY_NONE, nullptr, 0);
+  if (gattPsmValueHandle <= gattStatusCccHandle) {
+    gattPsmValueHandle = 0;
+  }
 
   // The Arduino wrapper discards connection handles, offsets, transaction
   // modes, and write errors. Register the native ATT callbacks after setup().
   gattServiceHandler.start_handle = gattControlValueHandle;
-  gattServiceHandler.end_handle = gattStatusCccHandle;
+  gattServiceHandler.end_handle = gattPsmValueHandle ? gattPsmValueHandle : gattStatusCccHandle;
   gattServiceHandler.read_callback = &handleGattRead;
   gattServiceHandler.write_callback = &handleGattWrite;
+  return true;
 }
 
 void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
@@ -1001,9 +1026,10 @@ void begin(const char* deviceName) {
   advertisedDeviceName[sizeof(advertisedDeviceName) - 1] = '\0';
 
   addGapService(deviceName);
-  addGattService();
+  l2capRegistered = false;
+  bool haveGatt = addGattService();
   BTstack.setup(deviceName);
-  att_server_register_service_handler(&gattServiceHandler);
+  if (haveGatt) att_server_register_service_handler(&gattServiceHandler);
 
   hciEventRegistration.callback = &packetHandler;
   hci_add_event_handler(&hciEventRegistration);
@@ -1014,6 +1040,7 @@ void begin(const char* deviceName) {
   l2cap_add_event_handler(&l2capEventRegistration);
 
   uint8_t result = l2cap_cbm_register_service(&packetHandler, LE_PSM, LEVEL_0);
+  l2capRegistered = result == ERROR_CODE_SUCCESS;
   if (result != ERROR_CODE_SUCCESS) {
     debug_log::log("[BT] Failed to register L2CAP CBM service: 0x%02x\n",
                   result);
