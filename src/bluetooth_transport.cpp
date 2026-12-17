@@ -61,13 +61,28 @@ uint32_t connectionGeneration = 0;
 // The control session ends at channel close, regardless of this deadline.
 constexpr uint64_t IDLE_RELEASE_US = 300000;
 constexpr uint64_t REOPEN_GRACE_US = 150000;
-enum class ReleasePhase : uint8_t { RETAINING, DISCONNECTING, RETRY };
+constexpr uint64_t DISCONNECT_BACKOFF_US = 50000;
+constexpr uint8_t MAX_DISCONNECT_ATTEMPTS = 3;
+// A missing event is not proof of failure. Allow two maximum LE supervision
+// intervals before recovering the radio without duplicating a command.
+constexpr uint64_t DISCONNECT_STALL_US = 64000000;
+constexpr uint64_t RADIO_RESTART_TIMEOUT_US = 10000000;
+enum class ReleasePhase : uint8_t {
+  RETAINING,
+  DISCONNECTING,
+  RETRY,
+  RECOVER,
+  STOPPING,
+  STARTING
+};
 struct IdleRelease {
   hci_con_handle_t handle = HCI_CON_HANDLE_INVALID;
   uint32_t generation = 0;
   uint64_t deadline = 0;
   uint64_t limit = 0;
   ReleasePhase phase = ReleasePhase::RETAINING;
+  uint8_t attempts = 0;
+  bool resetConfirmed = false;
 };
 IdleRelease idleRelease;
 hci_con_handle_t l2capConnectionHandle = HCI_CON_HANDLE_INVALID;
@@ -577,6 +592,30 @@ void noteReopen(hci_con_handle_t handle) {
   }
 }
 
+// Called by the local hci.c override under the Bluetooth lock. Returning
+// true lets BTstack rearm this connection for a subsequent GAP request.
+// Never issue commands from inside its status/completion handler.
+extern "C" bool xrp_disconnect_failed(hci_con_handle_t handle, uint8_t status) {
+  if (!releaseCommitted(handle) ||
+      idleRelease.phase != ReleasePhase::DISCONNECTING)
+    return false;
+  debug_log::log("[BT] Disconnect attempt %u failed: 0x%02x\n",
+                 idleRelease.attempts, status);
+  if (idleRelease.attempts >= MAX_DISCONNECT_ATTEMPTS) {
+    idleRelease.phase = ReleasePhase::RECOVER;
+    return false;
+  }
+  idleRelease.phase = ReleasePhase::RETRY;
+  idleRelease.deadline =
+      time_us_64() + (DISCONNECT_BACKOFF_US << (idleRelease.attempts - 1));
+  return true;
+}
+
+bool restartingRadio() {
+  return idleRelease.phase == ReleasePhase::STOPPING ||
+         idleRelease.phase == ReleasePhase::STARTING;
+}
+
 // Called under BluetoothLock, just like the channel and ATT callbacks.
 void pollIdleRelease() {
   if (idleRelease.handle == HCI_CON_HANDLE_INVALID) return;
@@ -585,25 +624,45 @@ void pollIdleRelease() {
     idleRelease = {};
     return;
   }
-  if (idleRelease.phase == ReleasePhase::DISCONNECTING) return;
-  if (idleRelease.phase == ReleasePhase::RETAINING) {
-    if (l2capChannelId || gattNotificationsEnabled ||
-        activeTransport != Transport::TRANSPORT_NONE) {
-      idleRelease = {};
-      return;
+  if (restartingRadio()) {
+    if (idleRelease.phase == ReleasePhase::STOPPING &&
+        hci_get_state() == HCI_STATE_OFF) {
+      idleRelease.phase = ReleasePhase::STARTING;
+      hci_power_control(HCI_POWER_ON);
     }
-    if (time_us_64() < idleRelease.deadline) return;
+    return;
+  }
+  if (idleRelease.phase == ReleasePhase::RETAINING &&
+      (l2capChannelId || gattNotificationsEnabled ||
+       activeTransport != Transport::TRANSPORT_NONE)) {
+    idleRelease = {};
+    return;
+  }
+  const auto now = time_us_64();
+  if (idleRelease.phase != ReleasePhase::RECOVER && now < idleRelease.deadline)
+    return;
+  if (idleRelease.phase == ReleasePhase::RECOVER ||
+      idleRelease.phase == ReleasePhase::DISCONNECTING) {
+    // BTstack owns shutdown, including its one-second halt watchdog. On
+    // power-up it issues HCI Reset before returning to WORKING.
+    debug_log::println("[BT] Restarting radio after disconnect failure");
+    idleRelease.phase = ReleasePhase::STOPPING;
+    idleRelease.deadline = now + RADIO_RESTART_TIMEOUT_US;
+    hci_power_control(HCI_POWER_OFF);
+    return;
   }
 
   // Commit before entering BTstack. A late open now takes the unmatched
   // completion path, and gap_disconnect can complete inline.
   pendingL2capChannelId = 0;
   idleRelease.phase = ReleasePhase::DISCONNECTING;
+  idleRelease.deadline = now + DISCONNECT_STALL_US;
+  ++idleRelease.attempts;
   auto handle = leConnectionHandle;
   auto generation = connectionGeneration;
   if (!disconnectHandle(handle, "idle after L2CAP close") &&
       generation == connectionGeneration && releaseCommitted(handle)) {
-    idleRelease.phase = ReleasePhase::RETRY;
+    xrp_disconnect_failed(handle, ERROR_CODE_UNSPECIFIED_ERROR);
   }
 }
 
@@ -763,8 +822,42 @@ bool addGattService() {
   return true;
 }
 
+void clearPhysicalConnection() {
+  idleRelease = {};
+  ++connectionGeneration;
+  leConnectionHandle = HCI_CON_HANDLE_INVALID;
+  recordConnectionParameters(0, 0, 0);
+  clearL2capConnection();
+  clearGattConnection();
+  clearRxQueue();
+}
+
 void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
                    uint16_t size) {
+  // During power-down BTstack emits cleanup events even when the controller
+  // has not confirmed disconnect. Only a completed restart releases the gate.
+  if (restartingRadio()) {
+    if (packetType != HCI_EVENT_PACKET) return;
+    const auto event = hci_event_packet_get_type(packet);
+    if (idleRelease.phase == ReleasePhase::STARTING) {
+      // BTstack can advance initialization even on a failed Reset.
+      if (event == HCI_EVENT_COMMAND_COMPLETE && size >= 6 &&
+          hci_event_command_complete_get_command_opcode(packet) ==
+              HCI_OPCODE_HCI_RESET) {
+        idleRelease.resetConfirmed = packet[5] == ERROR_CODE_SUCCESS;
+      }
+      if (idleRelease.resetConfirmed && event == BTSTACK_EVENT_STATE &&
+          btstack_event_state_get_state(packet) == HCI_STATE_WORKING &&
+          hci_get_state() == HCI_STATE_WORKING) {
+        clearPhysicalConnection();
+        restartAdvertisingIfIdle("radio recovered");
+      }
+    }
+    // Keep declining requests and closing unclaimed channels until shutdown.
+    if (event != L2CAP_EVENT_CBM_INCOMING_CONNECTION &&
+        event != L2CAP_EVENT_CBM_CHANNEL_OPENED)
+      return;
+  }
   switch (packetType) {
     case HCI_EVENT_PACKET:
       switch (hci_event_packet_get_type(packet)) {
@@ -782,23 +875,14 @@ void packetHandler(uint8_t packetType, uint16_t channel, uint8_t* packet,
               hci_event_disconnection_complete_get_connection_handle(packet);
           if (hci_event_disconnection_complete_get_status(packet) !=
               ERROR_CODE_SUCCESS) {
-            if (releaseCommitted(handle)) {
-              idleRelease.phase = ReleasePhase::RETRY;
-            }
             break;
           }
           uint8_t reason = hci_event_disconnection_complete_get_reason(packet);
           debug_log::log("[BT] LE disconnected handle=0x%04x reason=0x%02x\n",
                         handle, reason);
           if (handle == leConnectionHandle) {
-            idleRelease = {};
             connectionInfo.lastDisconnectReason = reason;
-            ++connectionGeneration;
-            leConnectionHandle = HCI_CON_HANDLE_INVALID;
-            recordConnectionParameters(0, 0, 0);
-            clearL2capConnection();
-            clearGattConnection();
-            clearRxQueue();
+            clearPhysicalConnection();
           } else {
             if (handle == l2capConnectionHandle) {
               clearL2capConnection();
@@ -1223,12 +1307,19 @@ ReceiveResult readPacket(uint32_t& session, ReceivedPacket& packet,
   pollIdleRelease();
   // An idle retained link has no controller. Stay silent until a channel
   // opens, notifications resume, or physical disconnect restores discovery.
-  bool busy = leConnectionHandle != HCI_CON_HANDLE_INVALID &&
-              idleRelease.handle == HCI_CON_HANDLE_INVALID;
-  busy_advertising::poll(busy, advertisedDeviceName);
+  if (!restartingRadio()) {
+    bool busy = leConnectionHandle != HCI_CON_HANDLE_INVALID &&
+                idleRelease.handle == HCI_CON_HANDLE_INVALID;
+    busy_advertising::poll(busy, advertisedDeviceName);
+  }
   if (session != connectionGeneration) {
     session = connectionGeneration;
     return ReceiveResult::SESSION_CHANGED;
+  }
+  if (restartingRadio()) {
+    if (time_us_64() >= idleRelease.deadline)
+      return ReceiveResult::RADIO_STALLED;
+    return ReceiveResult::EMPTY;
   }
   if (rxReadIndex == rxWriteIndex) {
     return ReceiveResult::EMPTY;

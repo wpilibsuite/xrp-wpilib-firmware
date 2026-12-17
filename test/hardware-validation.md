@@ -230,3 +230,116 @@ was left disconnected and advertising normally with unchanged USB status,
 name and saved settings. No second adapter was available. The hardware
 runs tested ordinary behavior and did not reproduce the sub-millisecond
 race or inject controller failures.
+
+## Physical disconnect recovery, December 16, 2026
+
+### Controller simulation
+
+Run `python3 test/run_native.py` after installing the pinned PlatformIO
+framework. The `transport_hci` variant uses the same project-local
+`tools/btstack_hci.py` transformation as the board. Its isolated C library
+runs the installed HCI implementation, including the command scheduler,
+connection records, halt timer and initialization. A simulated transport
+counts actual HCI commands and injects events. The existing native fixture
+supplies ATT, L2CAP, advertising and the robot. No controller fault was
+injected on hardware.
+
+The bundled stack moves from SEND_DISCONNECT to SENT_DISCONNECT before
+transmission. It leaves that state set on either error below. A second
+GAP request then returns Command Disallowed (0x0c). The original GAP fake
+could return success in that situation. Command Status identifies the
+opcode without a connection handle. See Bluetooth Core 6.0, Vol 4, Part E,
+[sections 4.4, 7.1.6, 7.7.5 and 7.7.15](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-60/out/en/host-controller-interface/host-controller-interface-functional-specification.html).
+
+| Scenario over 60 simulated seconds | Before GAP / HCI | Corrected GAP / HCI |
+| --- | ---: | ---: |
+| Accepted, completion pending | 1 / 1 | 1 / 1 |
+| Failed Disconnection Complete | 2 / 1 | 2 / 2 |
+| Rejected Disconnect Command Status | 1 / 1 | 2 / 2 |
+
+The original independent reproducer stranded both failures. For the
+comparison above, the simulated link uses BTstack's idle defaults for
+Classic and PHY tasks on both versions. A zero-filled connection otherwise
+queues Sniff Subrating (0x0811) on rearm and the simple controller never
+answers it. The comparison withholds completion on the retry. The permanent
+suite additionally completes each retry and verifies discovery and handle
+reuse. With the previous transport and unpatched HCI the new test failed
+at the second transmitted Disconnect assertion.
+
+The override remembers the handle at command submission under BTstack's
+one-command limit and retires it on status, link loss or stack reset.
+Failed completion does not reach ATT or L2CAP, which would otherwise tear
+down live state. Only an explicit failure on the committed generation can
+rearm the stack for the next GAP request. Recheck serialization, event
+ordering, cleanup and initialization before updating the pinned hci.c
+digest. A source mismatch stops both the build and integration test.
+
+Idle release still uses 300 ms, 150 ms grace and a 450 ms cap. The control
+session ends immediately. The first two explicit failures schedule retries
+after 50 and 100 ms. A third failure or 64 seconds without a result on
+one attempt starts a BTstack power cycle. A queued or pending command is
+never repeated on a timer. BTstack's halt watchdog may synthesize cleanup
+events. The firmware keeps the session closed and advertising suppressed
+until a successful HCI Reset response and WORKING. If the cycle cannot
+meet both conditions in 10 seconds, the main loop disables outputs and
+requests a board restart outside the Bluetooth lock without saving settings.
+The simulated controller can reject Reset and still drive BTstack to
+WORKING, which exercises this last resort. The deadlines require a running
+firmware loop and responsive stack calls. A physically failed radio or a
+CPU hang cannot be repaired by this mechanism.
+
+### USB-powered Beta, normal operation only
+
+Use the preceding disabled-only procedure with the same Linux binaries on
+each image. Capture with btmon privately. Run 32 consecutive processes of
+`ble_reconnect --disabled <address> rapid`, then 12 immediate restarts of
+the real HALSim XRP extension with the saved target and both
+`HALSIMXRP_BT_ADDRESS` and `HALSIMXRP_BLUETOOTH_ADDRESS` unset. Run eight
+more direct processes with a one-second pause before each. Match each
+SPSM read to its channel request, status and control echo. Measure release
+from end of traffic to HCI disconnect in the spaced group. Times in ms
+are median / nearest-rank p95, including retries and the initial cold link.
+
+| Workload | Earlier reference | Previous image, this run | Recovery image |
+| --- | ---: | ---: | ---: |
+| Direct readiness, 32 | 228.54 / 243.39 | 240.36 / 257.94 | 230.28 / 260.08 |
+| Saved-target readiness, 12 | 868.48 / 976.10 | 843.57 / 1117.62 | 862.83 / 1842.75 |
+| Physical release, 8 | 343.99 / 344.72 | 343.08 / 344.01 | 343.36 / 358.53 |
+
+Both images passed 52/52 attempts, each with fresh 0x0081 discovery and
+a matching L2CAP open, valid status and echo. Each direct series used one
+link without retries. The 31 retained reopens measured 240.35 / 256.53
+before and 230.23 / 245.07 after. Seven corrected spaced releases were
+342.6 to 343.7 ms. One was about one 15 ms connection interval later.
+All eight subsequent spaced connections succeeded. Spaced trials needed
+five link retries before and three after.
+
+All 11 subsequent saved scans in each series overlapped the retained
+link, with no false busy. They completed discovery after release and
+connected on fresh physical links. With 12 samples p95 is the maximum.
+The slowest corrected launch had two 0x3e link failures at 688 and 928 ms.
+The third link started at 1500 ms, the channel request followed at 1814 ms
+and the channel opened at 1843 ms. The two images had two and three
+0x3e retries respectively in the saved group.
+
+An additional 32 immediate saved launches on the corrected image passed
+with seven retries. Across all 44, readiness was 871.47 / 1203.70,
+including ten 0x3e retries on nine launches. All 42 subsequent scans
+overlapped retention. All 44 had fresh SPSM reads, L2CAP opens, status
+and echo without false busy. For the 35 without retries readiness was
+857.17 / 975.86. The increased overall tail is real. The trace places the
+extra time in physical link setup before discovery, and these samples
+cannot establish a change in radio failure probability.
+
+With an active disabled owner, the same-adapter HALSim observer saw a
+busy advertisement and stopped at 696 ms without a channel attempt. The
+owner continued through echo 499. Saved startup after release took 764 ms.
+Forced GATT passed with an echo. The USB status matched the previous
+image and the final scan verified normal advertising, unchanged name,
+unchanged saved configuration and no connection. No second adapter was
+available. Production and probe images were built only. Hardware testing
+did not exercise radio reset, reboot or injected controller errors.
+
+Installed standard Beta 0x0081 UF2 SHA-256
+`6582831026a022b24a54472b0b8242d66c72f7a0f7ab147f3d8854ce82481fb3`.
+The previous image was retained for rollback.

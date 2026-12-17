@@ -34,6 +34,22 @@ extern "C" {
 #include "gap.h"
 #include "hci.h"
 #include "l2cap.h"
+#ifdef XRP_TEST_HCI
+static bool useHci;
+static bool rejectInline;
+void radio_setup(btstack_packet_handler_t);
+void radio_add(uint16_t);
+unsigned radio_sent();
+unsigned radio_resets();
+HCI_STATE radio_state();
+int radio_power(HCI_POWER_MODE);
+uint8_t radio_disconnect(uint16_t);
+void radio_credit(uint8_t);
+void radio_status(uint8_t);
+void radio_complete(uint16_t, uint8_t);
+void radio_tick();
+void radio_boot(uint8_t);
+#endif
 }
 #include <algorithm>
 #include <cassert>
@@ -236,7 +252,18 @@ void gap_advertisements_set_params(uint16_t low, uint16_t high, uint8_t type,
 
 HCI_STATE hci_get_state() {
   requireBluetoothLock();
+#ifdef XRP_TEST_HCI
+  if (useHci) return radio_state();
+#endif
   return HCI_STATE_WORKING;
+}
+int hci_power_control(HCI_POWER_MODE mode) {
+  requireBluetoothLock();
+#ifdef XRP_TEST_HCI
+  if (useHci) return radio_power(mode);
+#endif
+  (void)mode;
+  std::abort();
 }
 void hci_add_event_handler(
     btstack_packet_callback_registration_t* registration) {
@@ -353,6 +380,18 @@ uint8_t gap_disconnect(hci_con_handle_t handle) {
   requireBluetoothLock();
   disconnectedHandle = handle;
   ++disconnectRequests;
+#ifdef XRP_TEST_HCI
+  if (useHci) {
+    auto result = radio_disconnect(handle);
+    if (rejectInline) {
+      radio_status(ERROR_CODE_COMMAND_DISALLOWED);
+    } else if (inlineDisconnect) {
+      radio_status(0);
+      radio_complete(handle, 0);
+    }
+    return result;
+  }
+#endif
   if (inlineDisconnect) disconnect(handle);
   return disconnectResult;
 }
@@ -844,6 +883,178 @@ int main() {
     assert(BTstack.advertising && linkLimit == 1 && advType == 0);
     assert(std::memcmp(BTstack.advData, ad.advertisingData, 31) == 0);
   };
+#ifdef XRP_TEST_HCI
+  useHci = true;
+  radio_setup(hciHandler);
+  auto advance = [](uint64_t us) {
+    testMicros += us;
+    loop();
+  };
+  auto start = [&] {
+    radio_add(connection);
+    startRetention();
+    advance(300000);
+  };
+  auto terminal = [&] {
+    assertSilent();
+    assert(connected());
+    connectGatt();
+    assert(write(cccHandle, {1, 0}) == ATT_ERROR_WRITE_NOT_PERMITTED);
+    assert(write(controlHandle, {0, 0, 0, 0, 0}) ==
+           ATT_ERROR_WRITE_NOT_PERMITTED);
+    const auto before = channelCloses;
+    incomingL2cap();
+    openL2cap();
+    assert(channelCloses == before + 1);
+    control(1, 0);
+    control(2);
+    checkRead(connection);
+    assert(!connectionDiagnostics().l2capConnected);
+    assert(!connectionDiagnostics().rxQueueUsed);
+    assert(!xrp::testRobotEnabled && !wpilib_protocol::dsWatchdogActive());
+    assertSilent();
+  };
+  auto commandStatus = [](uint8_t result) {
+    BluetoothLock lock;
+    radio_status(result);
+  };
+  auto complete = [](uint8_t result) {
+    BluetoothLock lock;
+    radio_complete(connection, result);
+  };
+  constexpr uint8_t failure = ERROR_CODE_UNSPECIFIED_ERROR;
+  // With no command credit even a successful GAP call just queues the work.
+  radio_credit(0);
+  auto initial = disconnectRequests;
+  start();
+  advance(1000000);
+  assert(disconnectRequests == initial + 1 && radio_sent() == 0);
+  radio_credit(1);
+  commandStatus(0);
+  advance(59000000);
+  assert(disconnectRequests == initial + 1 && radio_sent() == 1);
+  terminal();
+  complete(0);
+  checkReleased();
+
+  for (bool rejected : {true, false}) {
+    auto sent = radio_sent();
+    start();
+    assert(radio_sent() == sent + 1);
+    commandStatus(rejected ? failure : 0);
+    if (!rejected) complete(failure);
+    advance(49999);
+    terminal();
+    assert(radio_sent() == sent + 1);
+    advance(1);
+    assert(radio_sent() == sent + 2);
+    complete(failure);  // stale failure before retry status
+    commandStatus(0);
+    advance(1000000);
+    assert(radio_sent() == sent + 2);
+    terminal();
+    complete(0);
+    checkReleased();
+  }
+
+  // A rejection delivered inside gap_disconnect must survive its return.
+  rejectInline = true;
+  start();
+  rejectInline = false;
+  auto priorSent = radio_sent();
+  advance(50000);
+  assert(radio_sent() == priorSent + 1);
+  commandStatus(0);
+  complete(0);
+  checkReleased();
+
+  start();
+  commandStatus(failure);
+  complete(0);  // peer leaves during backoff
+  auto count = radio_sent();
+  advance(100000);
+  assert(radio_sent() == count);
+  checkReleased();
+
+  start();
+  complete(0);  // peer leaves before status
+  checkReleased();
+  radio_add(connection);
+  connectLe();
+  commandStatus(failure);  // previous generation
+  incomingL2cap();
+  openL2cap();
+  control(1);
+  loop();
+  assert(!xrp::testRobotEnabled);
+  control(2, 0);
+  control(3);
+  loop();
+  assert(xrp::testRobotEnabled);
+  assertBusy();
+  closeChannel();
+  loop();
+  inlineDisconnect = true;
+  advance(300000);
+  inlineDisconnect = false;
+  checkReleased();
+
+  // Three explicit failures, then the real halt timer and HCI Reset.
+  auto resets = radio_resets();
+  count = radio_sent();
+  start();
+  for (unsigned delay : {50000, 100000}) {
+    commandStatus(failure);
+    advance(delay - 1);
+    assert(radio_sent() == ++count);
+    terminal();
+    advance(1);
+  }
+  commandStatus(0);
+  complete(failure);
+  loop();
+  terminal();
+  assert(radio_state() == HCI_STATE_HALTING);
+  {
+    BluetoothLock lock;
+    radio_tick();
+  }
+  assert(radio_state() == HCI_STATE_OFF && radio_sent() == count + 1);
+  terminal();  // synthetic shutdown cleanup must not release the gate
+  loop();
+  assert(radio_resets() == resets + 1);
+  terminal();
+  {
+    BluetoothLock lock;
+    radio_boot(0);
+  }
+  checkReleased();
+  // Same handle is usable again. Lose the next status, then reject Reset.
+  // Even if BTstack reports WORKING, keep the terminal gate closed.
+  count = radio_sent();
+  start();
+  advance(64000000);
+  assert(radio_sent() == count + 1);
+  {
+    BluetoothLock lock;
+    radio_tick();
+  }
+  loop();
+  assert(radio_resets() == resets + 2);
+  {
+    BluetoothLock lock;
+    radio_boot(failure);
+  }
+  terminal();
+  const auto boots = rp2040.restarts;
+  const auto saves = LittleFS.writeOpens;
+  advance(9999999);
+  assert(rp2040.restarts == boots);
+  advance(1);
+  assert(rp2040.restarts == boots + 1 && LittleFS.writeOpens == saves);
+  terminal();
+  return 0;
+#endif
   for (bool success : {true, false}) {
     startRetention();
     const auto session = connectionSession();

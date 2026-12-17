@@ -398,12 +398,20 @@ void loop() {
     auto result = bluetooth_transport::readPacket(session, controlPacket,
                                                   acceptControlPacket);
     if (result == ReceiveResult::EMPTY) break;
-    if (result == ReceiveResult::SESSION_CHANGED) {
+    if (result == ReceiveResult::SESSION_CHANGED ||
+        result == ReceiveResult::RADIO_STALLED) {
       wpilib_protocol::startControlSession();
       wpilib_protocol::clearCommandAck();
       _commandAckUntilMs = 0;
       xrp::robotSetEnabled(false);
       xrp::imuSetEnabled(false);
+      if (result == ReceiveResult::RADIO_STALLED) {
+        // Only if the controller reset itself failed to restore the stack.
+        // Run outside the Bluetooth lock, with outputs off, without saving.
+        debug_log::println("[BT] Radio restart stalled, rebooting");
+        rp2040.restart();
+        return;
+      }
     } else if (result == ReceiveResult::ACCEPTED) {
       if (networkToUInt16(controlPacket.data, 3) ==
           wpilib_protocol::CONTROL_CLIENT_LABEL) {
