@@ -31,7 +31,7 @@ Upon boot up, the following will happen:
   * The device name can be customized with the Bluetooth configuration in `/config.ini`; the firmware always advertises names with the `WPIXRP-` prefix
   * When idle, the primary advertisement includes the complete Bluetooth device name
   * When idle, the scan response includes the WPILib XRP GATT service UUID `7d2ea28a-f7bd-485d-9d6a-2c3f0b214a3f`
-  * The optional high-performance packet channel uses LE L2CAP Credit-Based Mode on PSM `0x0081`
+  * The optional high-performance packet channel uses LE L2CAP Credit-Based Mode with a GATT-discovered SPSM
 
 For ideal use, the XRP should be placed on a flat surface prior to power up, and if necessary, users can hit the reset button to restart the firmware and IMU calibration process.
 
@@ -120,7 +120,7 @@ The firmware exposes two packet transports:
   * Control property: `WRITE_WITHOUT_RESPONSE`
   * Status characteristic UUID: `7d2ea28c-f7bd-485d-9d6a-2c3f0b214a3f`
   * Status property: `NOTIFY`
-* LE L2CAP Credit-Based Mode PSM: `0x0081`
+* Read-only SPSM characteristic `7d2ea28d-f7bd-485d-9d6a-2c3f0b214a3f` returns two little-endian bytes in the dynamic range `0x0080`–`0x00ff`. The default remains `81 00` for compatibility with older clients. Read it afresh before every LE credit-based channel open, even on a retained link. Use packet GATT if it is missing (older firmware), invalid, unreadable (including registration failure), or the channel is refused. This metadata does not change packet byte order or start a control session.
 
 While connected, controllers supporting simultaneous peripheral and
 non-connectable advertising broadcast usage about once per second to limit
