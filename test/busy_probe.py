@@ -17,37 +17,115 @@ RESULT = b"XP\x00\x20\x00"
 PERIOD = 0.02
 
 
-def connect_l2cap(address, random):
+@contextmanager
+def connect_l2cap(address, random, local_address, psm):
     """Use sockaddr_l2 to select the LE address type, including on older Python."""
     libc = ctypes.CDLL(None, use_errno=True)
-    sock = socket.socket(
+    with socket.socket(
         socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP
+    ) as sock:
+        sock.setsockopt(274, 4, b"\x01\x00")  # BT_SECURITY_LOW
+        local = struct.pack(
+            "=HH6sHBx",
+            socket.AF_BLUETOOTH,
+            0,
+            bytes.fromhex(local_address.replace(":", ""))[::-1],
+            0,
+            1,
+        )
+        addr = bytes.fromhex(address.replace(":", ""))[::-1]
+        if len(addr) != 6:
+            raise ValueError("expected a six-byte Bluetooth address")
+        remote = struct.pack("=H", socket.AF_BLUETOOTH) + struct.pack(
+            "<H6sHBx", psm, addr, 0, 2 if random else 1
+        )
+        sock.setblocking(False)
+        if libc.bind(sock.fileno(), local, len(local)) < 0:
+            raise OSError(ctypes.get_errno(), "BLE bind failed")
+        if libc.connect(sock.fileno(), remote, len(remote)) < 0:
+            if ctypes.get_errno() != errno.EINPROGRESS:
+                raise OSError(ctypes.get_errno(), "BLE connect failed")
+            if not select.select([], [sock], [], 8)[1]:
+                raise TimeoutError("XRP connection timed out")
+            error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            if error:
+                raise OSError(error, "XRP connection failed")
+        yield sock
+
+
+SERVICE = "org.bluez.GattService1"
+CHAR = "org.bluez.GattCharacteristic1"
+DEVICE = "org.bluez.Device1"
+
+
+def uuid(suffix):
+    return f"7d2ea28{suffix}-f7bd-485d-9d6a-2c3f0b214a3f"
+
+
+def unique(paths, role):
+    matches = list(paths)
+    if len(matches) != 1:
+        raise ValueError(f"Expected one {role}, found {len(matches)}")
+    return matches[0]
+
+
+def resolve(objects, path):
+    service = unique(
+        (
+            key
+            for key, obj in objects.items()
+            if obj.get(SERVICE, {}).get("Device") == path
+            and obj[SERVICE]["UUID"].lower() == uuid("a")
+            and obj[SERVICE]["Primary"]
+        ),
+        "XRP service",
     )
-    sock.setsockopt(274, 4, b"\x01\x00")  # BT_SECURITY_LOW
-    local = struct.pack("=HH6sHBx", socket.AF_BLUETOOTH, 0, bytes(6), 0, 1)
-    addr = bytes.fromhex(address.replace(":", ""))[::-1]
-    if len(addr) != 6:
-        raise ValueError("expected a six-byte Bluetooth address")
-    remote = struct.pack("=H", socket.AF_BLUETOOTH) + struct.pack(
-        "<H6sHBx", 0x81, addr, 0, 2 if random else 1
-    )
-    sock.setblocking(False)
-    if libc.bind(sock.fileno(), local, len(local)) < 0:
-        raise OSError(ctypes.get_errno(), "BLE bind failed")
-    if libc.connect(sock.fileno(), remote, len(remote)) < 0:
-        if ctypes.get_errno() != errno.EINPROGRESS:
-            raise OSError(ctypes.get_errno(), "BLE connect failed")
-        if not select.select([], [sock], [], 8)[1]:
-            raise TimeoutError("XRP connection timed out")
-        error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-        if error:
-            raise OSError(error, "XRP connection failed")
-    return sock
+
+    def characteristic(suffix, flag):
+        return unique(
+            (
+                key
+                for key, obj in objects.items()
+                if obj.get(CHAR, {}).get("Service") == service
+                and obj[CHAR]["UUID"].lower() == uuid(suffix)
+                and flag in obj[CHAR]["Flags"]
+            ),
+            f"{flag} characteristic {uuid(suffix)}",
+        )
+
+    return characteristic
+
+
+def read_psm(characteristic, options):
+    data = bytes(characteristic.ReadValue(options, timeout=5))
+    value = int.from_bytes(data, "little")
+    if len(data) != 2 or not 0x80 <= value <= 0xFF:
+        raise ValueError(f"Invalid XRP SPSM {data.hex()}")
+    return value
 
 
 @contextmanager
-def connect_gatt(address, adapter):
-    """Acquire BlueZ write and notification sockets from an idle XRP."""
+def session(device, props):
+    if props.Get(DEVICE, "Connected"):
+        raise RuntimeError("Already connected. Disconnect the other client first.")
+    device.Connect(timeout=12)
+    try:
+        until = time.monotonic() + 9
+        while not props.Get(DEVICE, "ServicesResolved"):
+            if not props.Get(DEVICE, "Connected"):
+                raise ConnectionError("Disconnected during discovery")
+            if time.monotonic() > until:
+                raise TimeoutError("GATT discovery timeout")
+            time.sleep(0.05)
+        yield
+    finally:
+        if props.Get(DEVICE, "Connected"):
+            device.Disconnect(timeout=5)
+
+
+@contextmanager
+def connect(args):
+    """Keep the dedicated board connected through resolution and packet I/O."""
     import dbus
 
     bus = dbus.SystemBus()
@@ -55,36 +133,48 @@ def connect_gatt(address, adapter):
     def interface(path, name):
         return dbus.Interface(bus.get_object("org.bluez", path), name)
 
-    path = f"/org/bluez/{adapter}/dev_{address.upper().replace(':', '_')}"
-    device = interface(path, "org.bluez.Device1")
+    adapter = f"/org/bluez/{args.adapter}"
+    manager = interface("/", "org.freedesktop.DBus.ObjectManager")
+    objects = manager.GetManagedObjects()
+    local = objects[adapter]["org.bluez.Adapter1"]["Address"]
+    path = unique(
+        (
+            key
+            for key, obj in objects.items()
+            if obj.get(DEVICE, {}).get("Adapter") == adapter
+            and obj[DEVICE]["Address"].upper() == args.address.upper()
+            and obj[DEVICE]["AddressType"] == ("random" if args.random else "public")
+        ),
+        "matching XRP device (scan first)",
+    )
     props = interface(path, "org.freedesktop.DBus.Properties")
-    if props.Get("org.bluez.Device1", "Connected"):
-        raise RuntimeError("Already connected. Disconnect the other client first.")
-    device.Connect(timeout=12)
-    try:
-        until = time.monotonic() + 9
-        while not props.Get("org.bluez.Device1", "ServicesResolved"):
-            if time.monotonic() > until:
-                raise TimeoutError("GATT discovery timeout")
-            time.sleep(0.05)
-        manager = interface("/", "org.freedesktop.DBus.ObjectManager")
-        characteristic = "org.bluez.GattCharacteristic1"
-        chars = {
-            str(attrs[characteristic]["UUID"]): interface(key, characteristic)
-            for key, attrs in manager.GetManagedObjects().items()
-            if key.startswith(path + "/") and characteristic in attrs
-        }
-        write = chars["7d2ea28b-f7bd-485d-9d6a-2c3f0b214a3f"]
-        read = chars["7d2ea28c-f7bd-485d-9d6a-2c3f0b214a3f"]
-        notify, mtu = read.AcquireNotify(dbus.Dictionary(signature="sv"))
+    options = dbus.Dictionary(signature="sv")
+    with session(interface(path, DEVICE), props):
+        lookup = resolve(manager.GetManagedObjects(), path)
+
+        def get(suffix, flag):
+            return interface(lookup(suffix, flag), CHAR)
+
+        if not args.gatt:
+            psm = read_psm(get("d", "read"), options)
+            print(f"Read SPSM {psm:#06x}", flush=True)
+            if args.discover:
+                yield None
+                return
+            if not all(props.Get(DEVICE, k) for k in ("Connected", "ServicesResolved")):
+                raise ConnectionError("XRP link lost after read")
+            with connect_l2cap(args.address, args.random, local, psm) as sock:
+                yield sock, sock
+            return
+        write = get("b", "write-without-response")
+        read = get("c", "notify")
+        notify, mtu = read.AcquireNotify(options)
         with socket.socket(fileno=notify.take()) as rx:
             if mtu < 95:
                 raise ValueError(f"ATT MTU {mtu} is too small for full XRP status")
-            handle, _ = write.AcquireWrite(dbus.Dictionary(signature="sv"))
+            handle, _ = write.AcquireWrite(options)
             with socket.socket(fileno=handle.take()) as tx:
                 yield tx, rx
-    finally:
-        device.Disconnect()
 
 
 def run(tx, rx, args):
@@ -207,11 +297,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("address")
     transport = parser.add_mutually_exclusive_group()
-    transport.add_argument("--random", action="store_true", help="L2CAP random address")
+    transport.add_argument("--discover", action="store_true", help="Read SPSM only")
+    parser.add_argument("--random", action="store_true", help="L2CAP random address")
     transport.add_argument(
         "--gatt", action="store_true", help="Use BlueZ GATT instead of L2CAP"
     )
-    parser.add_argument("--adapter", default="hci0", help="BlueZ adapter for GATT")
+    parser.add_argument("--adapter", default="hci0", help="BlueZ adapter")
     parser.add_argument("--board", help="Expected board ID, e.g. a1b2-c3d4")
     parser.add_argument("--label", default="Table 07")
     parser.add_argument("--rounds", type=int, default=3)
@@ -227,9 +318,6 @@ if __name__ == "__main__":
         parser.error(
             "each phase must be 0 to 300 seconds long and at least one round is required"
         )
-    if args.gatt:
-        with connect_gatt(args.address, args.adapter) as (tx, rx):
-            run(tx, rx, args)
-    else:
-        with connect_l2cap(args.address, args.random) as sock:
-            run(sock, sock, args)
+    with connect(args) as sockets:
+        if sockets:
+            run(*sockets, args)
