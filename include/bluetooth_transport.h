@@ -111,7 +111,9 @@ struct ReceivedPacket {
   char data[MAX_PACKET_SIZE];
 };
 
-enum class ReceiveResult { EMPTY, SESSION_CHANGED, IGNORED, ACCEPTED };
+enum class ReceiveResult {
+  EMPTY, SESSION_CHANGED, IGNORED, ACCEPTED, RADIO_STALLED
+};
 // Report a new session before consuming its first packet. The predicate runs
 // under the Bluetooth lock so acceptance and reply route selection are atomic.
 // Apply hardware commands after readPacket returns ACCEPTED.

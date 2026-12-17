@@ -88,3 +88,8 @@ Input voltage retest (beta and production boards):
 The native transport tests cover fresh read-only SPSM metadata, including
 an even number and a registration failure. Run the Linux probe unit tests
 with python3 -m unittest discover -s test -p 'test_busy_probe.py'.
+
+The Linux native suite also builds a private shared library from the
+project-patched Arduino-Pico hci.c. The transport_hci variant counts
+Disconnect and Reset commands at a simulated controller. See
+hardware-validation.md for failure injection and the on-board checks.
