@@ -1,9 +1,16 @@
 # Testing XRP in-use advertisements
 
-The standard firmware advertises usage while connected. To test it, connect
+The standard firmware advertises usage during an active session. To test it, connect
 with the simulator, keep the Driver Station disabled, and edit **Computer label**.
 Use **Scan** on another computer or the observer in step 3 below. Verify that
 clearing the label shows **In use** and disconnecting restores normal discovery.
+
+When the last L2CAP channel closes with no GATT owner or subscription,
+the retained link should be silent. Check at 100 ms and through physical
+release. A successful channel reopen or a new status subscription restores
+non-connectable busy advertising. An unsuccessful reopen stays silent.
+Normal connectable discovery resumes only after physical disconnect.
+Closing an unused channel must preserve an independent GATT owner's beacon.
 
 The optional probe builds also support test commands to turn advertising on
 and off during a single connection. Only these builds support the A/B commands. After scanning, use
