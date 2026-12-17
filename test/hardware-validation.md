@@ -78,3 +78,155 @@ Repeat on a build that sets `XRP_TEST_LE_PSM=0x82` while retaining the
 normal Bluetooth build flags. Restore the standard Beta image afterward.
 Registration failure and missing metadata allocation were exercised in
 native tests. No radio test required a deliberately broken release image.
+
+## Bounded link retention follow-up, December 15–16, 2026
+
+The 148 fresh links above describe the initial standard build. The follow-up
+started with that same build and ended with the standard 0x0081 Beta UF2
+`96c39c2dcf830d568907dd478cd32424f94fc6c964cdabdb61e5f36f80088e1f`.
+All radio tests used disabled controls with zero outputs.
+
+The trace showed channel shutdown followed by remote physical termination
+(0x13), without a host HCI Disconnect command. With the same discovery
+client, delaying idle release let 11 of 12 launches reuse the first link
+(274 ms median readiness on retained links). With final Linux discovery,
+the full measurements were as follows. Timings are request to ready,
+median/p95 in milliseconds.
+
+| Workload | Immediate disconnect, original discovery | Delayed release, optimized discovery | Successful links before → after |
+|---|---:|---:|---:|
+| 128 immediate process launches | 618.88/722.85 | 239.25/243.53 | 128 → 1 |
+| 20 launches with 5 s pauses | 598.36/700.59 | 550.05/683.84 | 20 → 20 |
+| 20 same-process opens | 636.26/719.92 | 239.62/254.34 | 20 → 1 |
+
+Each cohort returned full status and control echo on every attempt. Each
+channel had its own two-byte SPSM read on the same link, without packet
+subscription or local MTU exchange. Twelve launches on the alternate build
+used 0x0082. Twelve on stock rollback used GATT exclusively. HALSim Identify
+passed on both and on restoration.
+
+For reproduction use the disabled driver and commands in allwpilib
+`wpinet/doc/bluetooth-le-validation.md`. Measure through physical termination
+as well as host Disconnect. After spaced attempts, median/p95 release from
+the application stop marker rose from 58.12/59.04 to 343.42/344.25 ms.
+Four trials per additional pause showed reuse at 50 and 100 ms, a retry
+during teardown at 150, 200, 250 and 300 ms, and a clean new link at 350,
+500 and 800 ms. These trials used one adapter. A second controller handoff
+and bonded-device behavior still need independent verification.
+
+Run `python3 test/run_native.py` for the idle deadline, bounded extension,
+failed reopen, stale callbacks, reused handles, GATT ownership and session
+reset checks. Only fakes exercise enabling, watchdog and disabled-start
+transitions. The idle timer operates on the physical link only.
+
+## Busy advertising during retained idle time
+
+On December 16 the native regression reproduced anonymous busy advertising
+100 ms after L2CAP close on the previous retained build. The fix leaves the
+idle marker in place through the asynchronous disconnect request. The
+controller stays silent during idle retention. A successful channel reopen
+or subscription restores busy reporting. A separate GATT owner keeps its
+session. Physical termination restores normal connectable advertising.
+
+The installed standard 0x0081 Beta image has SHA-256
+`f077b3b72cf20637a2b11843141e057e4c29077ce1f547cbdda90536f64c47fb`.
+The USB status file matched the pre-flash copy. The previous UF2
+(`96c39c2dcf83`) and stock rollback were checked before installation.
+
+A preliminary Linux saved-target launch caught a false busy report on
+the previous firmware. The formal before and after matrices each passed
+128 immediate and 45 delayed launches with no busy detections. The
+real HALSim extension read a private copy of the saved settings with
+both Bluetooth address overrides unset. The corrected immediate series
+measured 843.13/942.97 ms median/p95 to ready from scan entry. All 127
+follow-on scans overlapped retention. The direct driver measured
+228.21/241.70 ms with a fresh SPSM read on every open and one link for
+128 launches. Twenty spaced direct launches measured 343.50/343.62 ms
+to physical release.
+
+A second process on the same adapter saw a live busy beacon after a
+retained L2CAP reopen and skipped automatic connection. GATT busy reports
+were also observed, although one scan missed the report and Linux refused
+the ATT connection as busy. The active clients continued through their
+final echoes. A second radio was unavailable. For the delay matrix,
+measurement commands and limitations see the saved-target section of
+allwpilib `wpinet/doc/bluetooth-le-validation.md`. Use `python3 test/run_native.py`
+to verify the silent interval and independent ownership deterministically.
+
+## Terminal physical disconnect, December 16, 2026
+
+The prior idle marker suppressed busy advertising but did not prevent a
+late open or CCCD enable from clearing it. Idle release now commits the
+handle and generation and drops the pending channel reservation before
+calling BTstack. Until successful physical completion, late successful
+opens are closed, failed opens are ignored, new requests are declined,
+and CCCD enables and control writes return ATT Write Not Permitted.
+Metadata reads cannot extend the deadline. The 300 ms idle window,
+150 ms grace and 450 ms cap are unchanged.
+
+In the installed Arduino-Pico BTstack, `l2cap_cbm_accept_connection` calls
+`l2cap_run`. The success event can arrive during acceptance or later when
+the response is sent. `gap_disconnect` can emit completion inline for a
+missing handle. It returns Command Disallowed for SEND_DISCONNECT and
+SENT_DISCONNECT. Wait for the existing completion in those states.
+The original fake allowed an immediate retry after a failed completion.
+The physical disconnect recovery section below supersedes that result
+with tests against the installed HCI state machine.
+
+### Deterministic reproduction
+
+Run `python3 test/run_native.py` with the installed BTstack headers. The
+native transport fake extends release with earlier failed reopens, accepts
+another incoming request at 449 ms, requests physical disconnect at
+450 ms and delivers success at 450.1 ms. Against the pre-fix transport,
+three isolated runs failed assertions for an adopted late channel, an
+incoming request that was not declined and an accepted late subscription.
+Only the native harness reproduced this exact ordering.
+
+The corrected ASan/UBSan suite passed all five transport variants and
+1,024 CID allocations. It checks delayed and inline callbacks, failed
+opens, rejected and already-pending disconnects, failed completion,
+late metadata reads, stale channel events, silence during teardown,
+handle reuse, pre-expiry reopen and subscription, watchdog and disabled
+start. All four Python busy-probe tests passed. Rebuild with
+`pio run -e xrp_beta -e xrp_prod -e xrp_beta_probe`. All three builds
+passed. Only the standard Beta ran on hardware.
+
+### Focused hardware check
+
+The dedicated USB Beta ran disabled with neutral controls. The same
+Linux clients, private HCI capture procedure and saved-target configuration
+as the preceding check were used. Each saved-target launch used the
+actual HALSim extension with the address overrides unset. The previous
+image was `f077b3b72cf2`. The standard 0x0081 UF2 installed after the
+native tests has SHA-256
+`cba49f2536768058dba5d444ae94ffe2b520c079bfc4b8e01c7404303d8165c9`.
+
+Median/p95 times in milliseconds. The previous reference used longer
+runs. For these small samples the saved-target and release p95 values
+are the observed maxima.
+
+| Measurement | Earlier reference | Matched prior image | Terminal release |
+|---|---:|---:|---:|
+| Direct readiness, 32 immediate | 228.21/241.70 | 229.75/244.65 | 228.54/243.39 |
+| Saved-target readiness, 12 immediate | 843.13/942.97 | 877.84/1109.30 | 868.48/976.10 |
+| Physical release, 8 spaced | ~343 | 343.33/343.54 | 343.99/344.72 |
+
+Both images passed all 52 attempts with a valid status, matching control
+echo, fresh SPSM read and matching L2CAP open each time. Each rapid
+series reused one successful physical link for 31 subsequent opens. All
+11 subsequent saved-target scans overlapped retention per image. Neither
+series reported false busy. Before the change there were six transient
+0x3e link failures and retries across the three groups. The corrected
+series had no retries or fallbacks. Its slowest saved launch spent 518 ms
+scanning and 458 ms on setup. These short runs cannot establish a change
+in radio failure rate.
+
+After a retained reopen, a second process on the same adapter saw a
+live busy advertisement and stopped after 695 ms without opening a
+channel. The owner continued through control echo 499. After release,
+automatic startup and a separate forced GATT check passed. The board
+was left disconnected and advertising normally with unchanged USB status,
+name and saved settings. No second adapter was available. The hardware
+runs tested ordinary behavior and did not reproduce the sub-millisecond
+race or inject controller failures.

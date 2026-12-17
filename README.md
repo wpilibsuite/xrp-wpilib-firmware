@@ -187,6 +187,16 @@ Control sequences use 16-bit modular ordering, accepting forward distances of 1â
 
 GATT clients must subscribe to status notifications before writing controls. Disconnecting the link, closing the controlling L2CAP channel, or unsubscribing the controlling GATT client ends the control session. Each new session requires a disabled update before enabling outputs. Closing an unused transport preserves the active transport's commands and sequence ordering.
 
+After an L2CAP close with no GATT owner or packet subscription, firmware
+requests physical disconnect after 300 ms of idle time. An SPSM read or
+incoming channel can allow 150 ms for reopening, capped at 450 ms from
+close. The firmware checks the deadline in the main loop. Allow additional
+time for radio teardown and advertising when switching computers. During
+idle retention the board sends neither busy nor connectable advertisements.
+A reopened channel or GATT subscription restores busy reporting. Control
+ownership ends immediately on controlling channel close. A returning
+client must send a new disabled update even on the same physical link.
+
 The firmware advertises a preferred connection interval of 7.5â€“15 ms and latency 0. The central device chooses the actual parameters. GATT clients subscribe through the status characteristic's client characteristic configuration descriptor (CCCD). WPILib requires an ATT MTU of at least 95 to receive a full 92-byte status packet with an Identify acknowledgement.
 
 ## Built-in IO Mapping
